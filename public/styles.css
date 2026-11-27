@@ -193,6 +193,23 @@ textarea:focus, input:focus, select:focus { border-color: var(--line-bright); bo
 .activity-item strong { color: var(--text); }
 .activity-item time { color: var(--faint); white-space: nowrap; font-size: 12px; }
 
+.github-connect { display: grid; grid-template-columns: minmax(260px, 1fr) auto auto auto; gap: 10px; align-items: end; margin-bottom: 16px; }
+.github-connect label { margin: 0; }
+.repo-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 12px; margin: 14px 0; }
+.scan-time { grid-column: 1 / -1; color: var(--faint); font-size: 12px; }
+.repos-list, .missions-list { display: grid; gap: 12px; margin-top: 12px; }
+.repo-card, .mission-card {
+  border: 1px solid var(--line); border-radius: 18px; padding: 16px;
+  background: rgba(255,255,255,0.035); display: grid; gap: 11px;
+}
+.repo-card.needs-work { border-color: rgba(251,191,36,.34); background: rgba(251,191,36,.035); }
+.repo-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; }
+.repo-top strong { font-size: 15px; }
+.repo-top p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.repo-links { display: grid; gap: 6px; }
+.repo-links a { color: var(--accent); text-decoration: none; font-size: 12px; }
+.subsection-title { margin: 8px 0 0; font-size: 15px; }
+
 dialog {
   width: min(720px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 24px;
   color: var(--text); background: #0b1221; box-shadow: var(--shadow); padding: 0;
@@ -216,5 +233,5 @@ dialog form { padding: 24px; display: grid; gap: 14px; }
   main { padding: 18px; }
   .hero, .panel-heading, .run-top, .connection-top { flex-direction: column; align-items: flex-start; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .orchestration-grid, .form-grid { grid-template-columns: 1fr; }
+  .orchestration-grid, .form-grid, .github-connect { grid-template-columns: 1fr; }
 }

@@ -18,6 +18,7 @@
       </div>
       <nav>
         <a href="#command" class="active">Command</a>
+        <a href="#autopilot">Repo autopilot</a>
         <a href="#connections">Connections</a>
         <a href="#catalog">Agent catalog</a>
         <a href="#activity">Activity</a>
@@ -90,6 +91,36 @@
           </div>
         </div>
         <div id="runsList" class="runs-list empty">No runs yet.</div>
+      </section>
+
+      <section id="autopilot" class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Repository autopilot</p>
+            <h3>Find broken repositories and dispatch fix missions</h3>
+          </div>
+          <span id="githubStatus" class="status-pill">checking GitHub</span>
+        </div>
+        <div class="notice">
+          Autopilot scans accessible GitHub repositories for open issues and failing workflow runs, then delegates repair missions to execution-capable connected agents. Agents are instructed to test their patches and open pull requests for review, never merge them.
+        </div>
+        <div class="github-connect">
+          <label>
+            <span>GitHub token for private repo discovery</span>
+            <input id="githubTokenInput" type="password" autocomplete="off" placeholder="Stored encrypted; local gh/env auth is used automatically when available">
+          </label>
+          <button id="connectGithubBtn" class="ghost">Save GitHub token</button>
+          <button id="scanReposBtn" class="primary">Scan repositories</button>
+          <button id="autopilotBtn" class="primary">Start autopilot</button>
+          <label class="interval-field">
+            <span>Automatic scan interval minutes</span>
+            <input id="autopilotIntervalInput" type="number" min="15" step="15" value="360">
+          </label>
+          <button id="autopilotSettingsBtn" class="ghost">Enable automatic autopilot</button>
+        </div>
+        <div id="repoScanSummary" class="repo-summary empty">No repository scan yet.</div>
+        <div id="reposList" class="repos-list"></div>
+        <div id="missionsList" class="missions-list"></div>
       </section>
 
       <section id="connections" class="panel">

@@ -40,7 +40,7 @@ function decryptSecret(payload) {
   }
 }
 
-const emptyState = { connections: [], runs: [], activity: [] };
+const emptyState = { connections: [], runs: [], activity: [], repoScans: [], missions: [], integrations: {}, settings: {} };
 function loadState() {
   try {
     return { ...emptyState, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) };
@@ -198,6 +198,231 @@ function cliStatus() {
     const path = detectCli(name);
     return { name, installed: Boolean(path), path };
   });
+}
+
+function runProcess(command, args = [], options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd || ROOT,
+      env: { ...process.env, ...(options.env || {}) },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    const timeout = setTimeout(() => {
+      child.kill('SIGTERM');
+      reject(new Error(`${command} timed out`));
+    }, options.timeoutMs || 10000);
+    child.stdout.on('data', d => { stdout += d; if (stdout.length > 500000) child.kill(); });
+    child.stderr.on('data', d => { stderr += d; if (stderr.length > 100000) stderr = stderr.slice(-100000); });
+    child.on('error', err => { clearTimeout(timeout); reject(err); });
+    child.on('close', code => {
+      clearTimeout(timeout);
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error((stderr || stdout || `${command} exited ${code}`).trim().slice(0, 1000)));
+    });
+  });
+}
+
+let githubAuthCache = { at: 0, value: null };
+async function resolveGithubAuth() {
+  if (Date.now() - githubAuthCache.at < 30000 && githubAuthCache.value) return githubAuthCache.value;
+  const saved = decryptSecret(state.integrations?.github?.secret);
+  if (saved) {
+    githubAuthCache = { at: Date.now(), value: { token: saved, source: 'saved token', connected: true } };
+    return githubAuthCache.value;
+  }
+  const envToken = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '';
+  if (envToken) {
+    githubAuthCache = { at: Date.now(), value: { token: envToken, source: 'environment token', connected: true } };
+    return githubAuthCache.value;
+  }
+  try {
+    const result = await runProcess('gh', ['auth', 'token'], { timeoutMs: 5000 });
+    const token = result.stdout.trim();
+    if (token) {
+      githubAuthCache = { at: Date.now(), value: { token, source: 'local gh CLI', connected: true } };
+      return githubAuthCache.value;
+    }
+  } catch {}
+  githubAuthCache = { at: Date.now(), value: { token: '', source: 'unauthenticated public GitHub API', connected: false } };
+  return githubAuthCache.value;
+}
+
+async function githubApi(pathname, auth, options = {}) {
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'user-agent': 'omniagent-control-plane',
+    'x-github-api-version': '2022-11-28'
+  };
+  if (auth?.token) headers.authorization = `Bearer ${auth.token}`;
+  return fetchJson(`https://api.github.com${pathname}`, { ...options, headers: { ...headers, ...(options.headers || {}) } }, options.timeoutMs || 30000);
+}
+
+async function scanOneRepository(fullName, auth) {
+  const clean = String(fullName || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/^\/+|\/+$/g, '');
+  const encoded = clean.split('/').map(encodeURIComponent).join('/');
+  const scan = { fullName: clean, openIssueCount: 0, openIssues: [], failingRunCount: 0, failingRuns: [], openPrCount: 0, openPrs: [], error: null };
+  try {
+    const [repo, issues, pulls, workflowRuns] = await Promise.all([
+      githubApi(`/repos/${encoded}`, auth),
+      githubApi(`/repos/${encoded}/issues?state=open&per_page=20`, auth).catch(() => []),
+      githubApi(`/repos/${encoded}/pulls?state=open&per_page=20`, auth).catch(() => []),
+      githubApi(`/repos/${encoded}/actions/runs?per_page=30`, auth).catch(() => ({ workflow_runs: [] }))
+    ]);
+    scan.private = Boolean(repo.private);
+    scan.defaultBranch = repo.default_branch || 'main';
+    scan.description = repo.description || '';
+    scan.url = repo.html_url || `https://github.com/${clean}`;
+    scan.openIssues = (Array.isArray(issues) ? issues : []).filter(issue => !issue.pull_request).slice(0, 10).map(issue => ({
+      number: issue.number, title: issue.title, url: issue.html_url, labels: (issue.labels || []).map(label => label.name || label).slice(0, 5)
+    }));
+    scan.openIssueCount = scan.openIssues.length;
+    scan.openPrs = (Array.isArray(pulls) ? pulls : []).slice(0, 10).map(pr => ({ number: pr.number, title: pr.title, url: pr.html_url }));
+    scan.openPrCount = scan.openPrs.length;
+    scan.failingRuns = (workflowRuns.workflow_runs || []).filter(run => run.conclusion === 'failure').slice(0, 10).map(run => ({
+      id: run.id, name: run.name, title: run.head_commit?.message?.split('\n')[0] || '', url: run.html_url, branch: run.head_branch, createdAt: run.created_at
+    }));
+    scan.failingRunCount = scan.failingRuns.length;
+  } catch (error) {
+    scan.error = String(error.message || error);
+  }
+  return scan;
+}
+
+async function discoverRepositories(auth, explicitRepos = []) {
+  const cleanExplicit = (explicitRepos || []).map(x => String(x).trim()).filter(Boolean);
+  if (cleanExplicit.length) return [...new Set(cleanExplicit)].slice(0, 50);
+  if (auth?.token) {
+    const repos = await githubApi('/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member', auth);
+    return repos.map(repo => repo.full_name).filter(Boolean).slice(0, 50);
+  }
+  try {
+    const result = await runProcess('gh', ['repo', 'list', '--limit', '50', '--json', 'nameWithOwner'], { timeoutMs: 10000 });
+    return JSON.parse(result.stdout).map(repo => repo.nameWithOwner).filter(Boolean);
+  } catch {
+    throw new Error('Connect a GitHub token or sign in to gh before scanning private repositories.');
+  }
+}
+
+function buildAutopilotPrompt(repoScan) {
+  const issues = (repoScan.openIssues || []).map(issue => `- #${issue.number}: ${issue.title} (${issue.url})`).join('\n') || '- No open issues returned by the scan.';
+  const failing = (repoScan.failingRuns || []).map(run => `- ${run.name || 'workflow'} on ${run.branch || repoScan.defaultBranch}: ${run.title || run.url} (${run.url})`).join('\n') || '- No failing workflow runs returned by the scan.';
+  return `You are an autonomous repository repair agent working through OmniAgent. Work remotely in repository ${repoScan.fullName} (${repoScan.url}).\n\nMission: proactively identify and fix real open issues and failing tests or CI. Thoroughly debug root causes, apply minimal correct patches, run the relevant tests/build checks, and submit a comprehensive pull request for human review. Do not merge the pull request. Do not commit secrets. Use only this agent connection's own account, credits, and permissions.\n\nCurrent scan signals:\nOpen issues:\n${issues}\n\nRecent failing workflow runs:\n${failing}\n\nRequired completion report: root cause, files changed, verification commands and results, pull request URL, and any remaining risks.`;
+}
+
+async function performRepositoryScan(options = {}) {
+  const auth = await resolveGithubAuth();
+  const repoNames = await discoverRepositories(auth, options.repos);
+  const repos = await Promise.all(repoNames.map(name => scanOneRepository(name, auth)));
+  const scan = {
+    id: id('scan'), createdAt: now(), authSource: auth.source, repos,
+    totals: {
+      repositories: repos.length,
+      reachable: repos.filter(r => !r.error).length,
+      openIssues: repos.reduce((sum, r) => sum + (r.openIssueCount || 0), 0),
+      failingRuns: repos.reduce((sum, r) => sum + (r.failingRunCount || 0), 0),
+      openPrs: repos.reduce((sum, r) => sum + (r.openPrCount || 0), 0)
+    }
+  };
+  state.repoScans = state.repoScans || [];
+  state.repoScans.unshift(scan);
+  state.repoScans = state.repoScans.slice(0, 20);
+  logActivity('repo-scan', `Repository scan found ${scan.totals.openIssues} open issue(s) and ${scan.totals.failingRuns} failing run(s) across ${scan.totals.repositories} repo(s)`, { scanId: scan.id });
+  saveState();
+  return scan;
+}
+
+function autopilotEligibleTargets(scan, options = {}) {
+  let targets = (scan.repos || []).filter(repo => !repo.error && ((repo.openIssueCount || 0) > 0 || (repo.failingRunCount || 0) > 0));
+  if (Array.isArray(options.repos) && options.repos.length) {
+    const wanted = new Set(options.repos);
+    targets = targets.filter(repo => wanted.has(repo.fullName));
+  }
+  if (options.respectCooldown !== false) {
+    const cooldownHours = Number(options.cooldownHours || state.settings?.autopilot?.cooldownHours || 24);
+    const cutoff = Date.now() - cooldownHours * 3600000;
+    const recent = new Set((state.runs || [])
+      .filter(run => run.origin === 'repository-autopilot' && run.repo && Date.parse(run.createdAt || 0) > cutoff)
+      .map(run => run.repo));
+    targets = targets.filter(repo => !recent.has(repo.fullName));
+  }
+  return targets;
+}
+
+function startAutopilotMission(scan, options = {}) {
+  const selected = Array.isArray(options.connectionIds) && options.connectionIds.length
+    ? options.connectionIds
+    : state.connections.filter(c => c.enabled !== false && ['cli', 'devin', 'webhook'].includes(c.kind)).map(c => c.id);
+  if (!selected.length) return { error: 'Connect or select at least one execution-capable agent (CLI, Devin, or webhook)' };
+  const targets = autopilotEligibleTargets(scan, options);
+  if (!targets.length) return { error: 'No scanned repositories currently need new fix missions' };
+  const mission = { id: id('mission'), scanId: scan.id, createdAt: now(), status: 'running', runIds: [], repos: targets.map(r => r.fullName) };
+  const errors = [];
+  for (const repo of targets) {
+    const started = startOrchestration({
+      prompt: buildAutopilotPrompt(repo),
+      mode: options.mode || 'parallel',
+      connectionIds: selected,
+      judgeConnectionId: options.judgeConnectionId || null,
+      origin: 'repository-autopilot',
+      missionId: mission.id,
+      repo: repo.fullName
+    });
+    if (started.error) errors.push({ repo: repo.fullName, error: started.error });
+    else mission.runIds.push(started.run.id);
+  }
+  if (!mission.runIds.length) return { error: errors[0]?.error || 'No autopilot runs could be started', errors };
+  state.missions = state.missions || [];
+  state.missions.unshift(mission);
+  state.missions = state.missions.slice(0, 100);
+  logActivity('autopilot-started', `Autopilot started ${mission.runIds.length} repository fix run(s)`, { missionId: mission.id, repos: mission.repos });
+  saveState();
+  return { mission, errors };
+}
+
+async function autopilotSchedulerTick() {
+  const settings = state.settings?.autopilot;
+  if (!settings?.enabled) return;
+  const intervalMinutes = Math.max(15, Number(settings.intervalMinutes || 360));
+  const lastRun = Date.parse(settings.lastRunAt || 0) || 0;
+  if (Date.now() - lastRun < intervalMinutes * 60000) return;
+  state.settings.autopilot.lastRunAt = now();
+  saveState();
+  try {
+    const scan = await performRepositoryScan({ repos: settings.repos || [] });
+    const result = startAutopilotMission(scan, {
+      connectionIds: settings.connectionIds || [],
+      mode: settings.mode || 'parallel',
+      respectCooldown: true,
+      cooldownHours: settings.cooldownHours || 24
+    });
+    if (result.error) logActivity('autopilot-idle', result.error, { scanId: scan.id });
+  } catch (error) {
+    logActivity('autopilot-error', String(error.message || error));
+  }
+}
+
+function startOrchestration({ prompt, mode = 'parallel', connectionIds = [], judgeConnectionId = null, origin = 'manual', missionId = null, repo = null }) {
+  const known = new Set(state.connections.map(c => c.id));
+  const missing = connectionIds.filter(x => !known.has(x));
+  if (!prompt) return { error: 'Prompt is required' };
+  if (!connectionIds.length) return { error: 'Select at least one agent' };
+  if (missing.length) return { error: 'Unknown connection selected' };
+  const run = {
+    id: id('run'), prompt, mode, connectionIds,
+    judgeConnectionId, status: 'queued', createdAt: now(), results: [], origin, missionId, repo
+  };
+  state.runs.unshift(run);
+  state.runs = state.runs.slice(0, 200);
+  saveState();
+  executeRun(run).catch(error => {
+    run.status = 'failed';
+    run.error = String(error.message || error);
+    run.completedAt = now();
+    updateRun(run);
+  });
+  return { run };
 }
 
 function resolveConnectionKind(provider, transport) {
@@ -423,8 +648,11 @@ function runCli(conn, prompt) {
   return new Promise((resolve, reject) => {
     if (!conn.commandTemplate) return reject(new Error('Missing command template'));
     const started = Date.now();
+    const childEnv = { ...process.env, OMNI_PROMPT: prompt };
+    delete childEnv.GH_TOKEN;
+    delete childEnv.GITHUB_TOKEN;
     const child = spawn('/bin/zsh', ['-lc', conn.commandTemplate], {
-      env: { ...process.env, OMNI_PROMPT: prompt },
+      env: childEnv,
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -589,6 +817,7 @@ function serveStatic(req, res, pathname) {
 async function handleApi(req, res, pathname) {
   if (req.method === 'GET' && pathname === '/api/state') {
     const recentRuns = state.runs.slice(0, 50);
+    const githubAuth = await resolveGithubAuth();
     return jsonResponse(res, 200, {
       ok: true,
       now: now(),
@@ -597,12 +826,81 @@ async function handleApi(req, res, pathname) {
       connections: state.connections.map(publicConnection),
       runs: recentRuns,
       activity: state.activity.slice(0, 100),
+      repoScans: (state.repoScans || []).slice(0, 10),
+      missions: (state.missions || []).slice(0, 20).map(mission => ({
+        ...mission,
+        runs: (mission.runIds || []).map(runId => {
+          const run = state.runs.find(r => r.id === runId);
+          return run ? { id: run.id, repo: run.repo, status: run.status, createdAt: run.createdAt, completedAt: run.completedAt } : { id: runId, status: 'missing' };
+        })
+      })),
+      github: { connected: githubAuth.connected, source: githubAuth.source },
+      autopilot: state.settings?.autopilot || { enabled: false, intervalMinutes: 360, cooldownHours: 24, connectionIds: [] },
       capabilities: {
         apiAgents: providers.filter(p => ['openai', 'anthropic', 'gemini', 'devin'].includes(p.kind)).length,
         cliAgents: providers.filter(p => p.kind === 'cli').length,
-        realtime: 'API and local CLI execution; browser-only agents are tracked as manual handoffs'
+        realtime: 'API and local CLI execution; browser-only agents are tracked as manual handoffs',
+        repositoryAutopilot: 'GitHub issue and workflow-failure discovery with delegated fix missions'
       }
     });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/github/connect') {
+    const body = await readBody(req);
+    const token = String(body.apiKey || '').trim();
+    if (!token) return jsonResponse(res, 400, { ok: false, error: 'GitHub token is required' });
+    state.integrations = state.integrations || {};
+    state.integrations.github = { secret: encryptSecret(token), updatedAt: now() };
+    githubAuthCache = { at: 0, value: null };
+    logActivity('github-connected', 'GitHub token saved encrypted for repository autopilot');
+    saveState();
+    return jsonResponse(res, 200, { ok: true, github: { connected: true, source: 'saved token' } });
+  }
+
+  if (req.method === 'DELETE' && pathname === '/api/github/connect') {
+    if (state.integrations) delete state.integrations.github;
+    githubAuthCache = { at: 0, value: null };
+    logActivity('github-disconnected', 'Saved GitHub token removed');
+    saveState();
+    return jsonResponse(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/repos/scan') {
+    const body = await readBody(req);
+    try {
+      const scan = await performRepositoryScan(body);
+      return jsonResponse(res, 200, { ok: true, scan });
+    } catch (error) {
+      return jsonResponse(res, 200, { ok: false, error: String(error.message || error) });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/autopilot/settings') {
+    const body = await readBody(req);
+    state.settings = state.settings || {};
+    state.settings.autopilot = {
+      ...(state.settings.autopilot || {}),
+      enabled: Boolean(body.enabled),
+      intervalMinutes: Math.max(15, Number(body.intervalMinutes || state.settings.autopilot?.intervalMinutes || 360)),
+      cooldownHours: Math.max(1, Number(body.cooldownHours || state.settings.autopilot?.cooldownHours || 24)),
+      connectionIds: Array.isArray(body.connectionIds) ? body.connectionIds.filter(Boolean) : (state.settings.autopilot?.connectionIds || []),
+      mode: ['parallel', 'pipeline', 'consensus'].includes(body.mode) ? body.mode : (state.settings.autopilot?.mode || 'parallel')
+    };
+    logActivity('autopilot-settings', `Repository autopilot ${state.settings.autopilot.enabled ? 'enabled' : 'disabled'}`, { intervalMinutes: state.settings.autopilot.intervalMinutes });
+    saveState();
+    return jsonResponse(res, 200, { ok: true, autopilot: state.settings.autopilot });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/autopilot/run') {
+    const body = await readBody(req);
+    const scan = (state.repoScans || []).find(s => s.id === body.scanId) || (state.repoScans || [])[0];
+    if (!scan) return jsonResponse(res, 400, { ok: false, error: 'Scan repositories before starting autopilot' });
+    const result = startAutopilotMission(scan, {
+      ...body,
+      respectCooldown: body.force === true ? false : true
+    });
+    if (result.error) return jsonResponse(res, 400, { ok: false, error: result.error, errors: result.errors || [] });
+    return jsonResponse(res, 202, { ok: true, mission: result.mission, errors: result.errors || [] });
   }
 
   if (req.method === 'POST' && pathname === '/api/connections') {
@@ -677,26 +975,15 @@ async function handleApi(req, res, pathname) {
     const prompt = String(body.prompt || '').trim();
     const mode = ['parallel', 'pipeline', 'consensus'].includes(body.mode) ? body.mode : 'parallel';
     const connectionIds = Array.isArray(body.connectionIds) ? body.connectionIds.filter(Boolean) : [];
-    if (!prompt) return jsonResponse(res, 400, { ok: false, error: 'Prompt is required' });
-    if (!connectionIds.length) return jsonResponse(res, 400, { ok: false, error: 'Select at least one agent' });
-    const known = new Set(state.connections.map(c => c.id));
-    const missing = connectionIds.filter(x => !known.has(x));
-    if (missing.length) return jsonResponse(res, 400, { ok: false, error: 'Unknown connection selected' });
-    const run = {
-      id: id('run'), prompt, mode, connectionIds,
+    const started = startOrchestration({
+      prompt,
+      mode,
+      connectionIds,
       judgeConnectionId: body.judgeConnectionId || null,
-      status: 'queued', createdAt: now(), results: []
-    };
-    state.runs.unshift(run);
-    state.runs = state.runs.slice(0, 200);
-    saveState();
-    executeRun(run).catch(error => {
-      run.status = 'failed';
-      run.error = String(error.message || error);
-      run.completedAt = now();
-      updateRun(run);
+      origin: 'manual'
     });
-    return jsonResponse(res, 202, { ok: true, run });
+    if (started.error) return jsonResponse(res, 400, { ok: false, error: started.error });
+    return jsonResponse(res, 202, { ok: true, run: started.run });
   }
 
   const runMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
@@ -738,6 +1025,8 @@ const server = http.createServer(async (req, res) => {
     jsonResponse(res, 500, { ok: false, error: String(error.message || error) });
   }
 });
+
+setInterval(() => autopilotSchedulerTick().catch(() => {}), 60000);
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`OmniAgent listening on http://localhost:${PORT}`);

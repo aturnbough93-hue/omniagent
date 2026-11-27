@@ -31,7 +31,17 @@ const els = {
   outputCostInput: document.getElementById('outputCostInput'),
   maxAcuInput: document.getElementById('maxAcuInput'),
   providerHelp: document.getElementById('providerHelp'),
-  toast: document.getElementById('toast')
+  toast: document.getElementById('toast'),
+  githubStatus: document.getElementById('githubStatus'),
+  githubTokenInput: document.getElementById('githubTokenInput'),
+  connectGithubBtn: document.getElementById('connectGithubBtn'),
+  scanReposBtn: document.getElementById('scanReposBtn'),
+  autopilotBtn: document.getElementById('autopilotBtn'),
+  autopilotIntervalInput: document.getElementById('autopilotIntervalInput'),
+  autopilotSettingsBtn: document.getElementById('autopilotSettingsBtn'),
+  repoScanSummary: document.getElementById('repoScanSummary'),
+  reposList: document.getElementById('reposList'),
+  missionsList: document.getElementById('missionsList')
 };
 
 let state = null;
@@ -187,6 +197,66 @@ function renderRuns() {
   }).join('');
 }
 
+function renderAutopilot() {
+  if (!els.githubStatus) return;
+  const github = state.github || {};
+  const autopilot = state.autopilot || {};
+  els.githubStatus.textContent = github.connected ? `GitHub: ${github.source}` : 'GitHub: token needed';
+  els.autopilotIntervalInput.value = autopilot.intervalMinutes || 360;
+  els.autopilotSettingsBtn.textContent = autopilot.enabled ? 'Disable automatic autopilot' : 'Enable automatic autopilot';
+  const scan = (state.repoScans || [])[0];
+  if (!scan) {
+    els.repoScanSummary.className = 'repo-summary empty';
+    els.repoScanSummary.textContent = 'No repository scan yet.';
+    els.reposList.innerHTML = '';
+  } else {
+    const totals = scan.totals || {};
+    els.repoScanSummary.className = 'repo-summary';
+    els.repoScanSummary.innerHTML = `
+      <div class="metric"><strong>${esc(totals.repositories || 0)}</strong><span>repositories scanned</span></div>
+      <div class="metric"><strong>${esc(totals.openIssues || 0)}</strong><span>open issues found</span></div>
+      <div class="metric"><strong>${esc(totals.failingRuns || 0)}</strong><span>failing workflow runs</span></div>
+      <div class="metric"><strong>${esc(totals.openPrs || 0)}</strong><span>open pull requests</span></div>
+      <div class="scan-time">Scanned ${esc(fmtTime(scan.createdAt))} using ${esc(scan.authSource || 'GitHub')}</div>`;
+    els.reposList.innerHTML = (scan.repos || []).map(repo => {
+      const needsWork = (repo.openIssueCount || 0) > 0 || (repo.failingRunCount || 0) > 0;
+      const issuePreview = (repo.openIssues || []).slice(0, 3).map(issue => `<a href="${esc(issue.url)}" target="_blank" rel="noreferrer">#${esc(issue.number)} ${esc(issue.title)}</a>`).join('');
+      const failurePreview = (repo.failingRuns || []).slice(0, 3).map(run => `<a href="${esc(run.url)}" target="_blank" rel="noreferrer">${esc(run.name || 'workflow')} · ${esc(run.branch || '')}</a>`).join('');
+      return `<article class="repo-card ${needsWork ? 'needs-work' : ''}">
+        <div class="repo-top">
+          <div><strong>${esc(repo.fullName)}</strong><p>${esc(repo.description || '')}</p></div>
+          ${repo.error ? '<span class="badge failed">unreachable</span>' : needsWork ? '<span class="badge running">needs fixes</span>' : '<span class="badge completed">clear</span>'}
+        </div>
+        <div class="connection-details">
+          <span class="chip">${esc(repo.openIssueCount || 0)} open issues</span>
+          <span class="chip">${esc(repo.failingRunCount || 0)} failing runs</span>
+          <span class="chip">${esc(repo.openPrCount || 0)} open PRs</span>
+          ${repo.private ? '<span class="chip">private</span>' : ''}
+        </div>
+        ${repo.error ? `<pre class="result-output error">${esc(repo.error)}</pre>` : ''}
+        <div class="repo-links">${issuePreview}${failurePreview}</div>
+      </article>`;
+    }).join('');
+  }
+  const missions = state.missions || [];
+  els.missionsList.innerHTML = missions.length ? `<h4 class="subsection-title">Autopilot missions</h4>` + missions.map(mission => {
+    const runs = mission.runs || [];
+    const running = runs.filter(run => ['queued', 'running'].includes(run.status)).length;
+    const failed = runs.filter(run => run.status === 'failed').length;
+    const done = runs.filter(run => run.status === 'completed').length;
+    return `<article class="mission-card">
+      <div class="repo-top"><strong>Mission ${esc(mission.id.slice(-6))}</strong>${statusBadge(running ? 'running' : failed ? 'failed' : 'completed')}</div>
+      <div class="connection-details">
+        <span class="chip">${esc((mission.repos || []).length)} repositories</span>
+        <span class="chip">${esc(done)} completed</span>
+        <span class="chip">${esc(running)} running</span>
+        <span class="chip">${esc(failed)} failed</span>
+      </div>
+      <p class="muted">${esc((mission.repos || []).join(', '))} · started ${esc(fmtTime(mission.createdAt))}</p>
+    </article>`;
+  }).join('') : '';
+}
+
 function renderConnections() {
   const connections = state.connections || [];
   if (!connections.length) {
@@ -264,6 +334,7 @@ function render() {
   renderMetrics();
   renderPicker();
   renderRuns();
+  renderAutopilot();
   renderConnections();
   renderCatalog();
   renderActivity();
@@ -361,6 +432,76 @@ async function saveConnection(event) {
   }
 }
 
+async function connectGithub() {
+  const apiKey = els.githubTokenInput.value.trim();
+  if (!apiKey) return toast('Paste a GitHub token first, or sign in to gh locally.');
+  els.connectGithubBtn.disabled = true;
+  try {
+    await api('/api/github/connect', { method: 'POST', body: JSON.stringify({ apiKey }) });
+    els.githubTokenInput.value = '';
+    toast('GitHub token saved encrypted');
+    await refresh();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    els.connectGithubBtn.disabled = false;
+  }
+}
+
+async function scanRepositories() {
+  els.scanReposBtn.disabled = true;
+  els.scanReposBtn.textContent = 'Scanning…';
+  try {
+    const result = await api('/api/repos/scan', { method: 'POST', body: '{}' });
+    toast(`Scan complete: ${result.scan.totals.openIssues} open issues, ${result.scan.totals.failingRuns} failing runs`);
+    await refresh();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    els.scanReposBtn.disabled = false;
+    els.scanReposBtn.textContent = 'Scan repositories';
+  }
+}
+
+async function toggleAutomaticAutopilot() {
+  const enabled = !(state.autopilot || {}).enabled;
+  const connectionIds = [...els.agentPicker.querySelectorAll('input[type=checkbox]:checked')].map(input => input.value);
+  try {
+    await api('/api/autopilot/settings', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled,
+        intervalMinutes: Number(els.autopilotIntervalInput.value || 360),
+        connectionIds,
+        mode: els.modeInput.value
+      })
+    });
+    toast(enabled ? 'Automatic autopilot enabled' : 'Automatic autopilot disabled');
+    await refresh();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function startAutopilot() {
+  const connectionIds = [...els.agentPicker.querySelectorAll('input[type=checkbox]:checked')].map(input => input.value);
+  els.autopilotBtn.disabled = true;
+  els.autopilotBtn.textContent = 'Starting…';
+  try {
+    const result = await api('/api/autopilot/run', {
+      method: 'POST',
+      body: JSON.stringify({ connectionIds, mode: els.modeInput.value, judgeConnectionId: els.judgeInput.value || null })
+    });
+    toast(`Autopilot started ${result.mission.runIds.length} repository fix run(s)`);
+    await refresh();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    els.autopilotBtn.disabled = false;
+    els.autopilotBtn.textContent = 'Start autopilot';
+  }
+}
+
 async function runSelected() {
   const prompt = els.promptInput.value.trim();
   const connectionIds = [...els.agentPicker.querySelectorAll('input[type=checkbox]:checked')].map(input => input.value);
@@ -388,6 +529,10 @@ async function runSelected() {
 
 els.refreshBtn.addEventListener('click', refresh);
 els.runBtn.addEventListener('click', runSelected);
+els.connectGithubBtn.addEventListener('click', connectGithub);
+els.scanReposBtn.addEventListener('click', scanRepositories);
+els.autopilotBtn.addEventListener('click', startAutopilot);
+els.autopilotSettingsBtn.addEventListener('click', toggleAutomaticAutopilot);
 els.newConnectionBtn.addEventListener('click', () => openDialog());
 els.newConnectionBtn2.addEventListener('click', () => openDialog());
 els.closeDialog.addEventListener('click', () => els.dialog.close());
