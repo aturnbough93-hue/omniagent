@@ -35,6 +35,11 @@ const els = {
   githubStatus: document.getElementById('githubStatus'),
   githubTokenInput: document.getElementById('githubTokenInput'),
   connectGithubBtn: document.getElementById('connectGithubBtn'),
+  oauthClientIdInput: document.getElementById('oauthClientIdInput'),
+  oauthClientSecretInput: document.getElementById('oauthClientSecretInput'),
+  saveOauthBtn: document.getElementById('saveOauthBtn'),
+  deviceGithubBtn: document.getElementById('deviceGithubBtn'),
+  deviceAuthStatus: document.getElementById('deviceAuthStatus'),
   scanReposBtn: document.getElementById('scanReposBtn'),
   autopilotBtn: document.getElementById('autopilotBtn'),
   autopilotIntervalInput: document.getElementById('autopilotIntervalInput'),
@@ -46,6 +51,7 @@ const els = {
 
 let state = null;
 let refreshing = false;
+let devicePollTimer = null;
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>'"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[ch]));
@@ -202,6 +208,14 @@ function renderAutopilot() {
   const github = state.github || {};
   const autopilot = state.autopilot || {};
   els.githubStatus.textContent = github.connected ? `GitHub: ${github.source}` : 'GitHub: token needed';
+  const oauth = state.githubOauth || {};
+  if (oauth.authorizationPending) {
+    els.deviceAuthStatus.className = 'device-auth';
+    els.deviceAuthStatus.innerHTML = `Enter code <strong>${esc(oauth.userCode)}</strong> at <a href="${esc(oauth.verificationUri)}" target="_blank" rel="noreferrer">${esc(oauth.verificationUri)}</a>, then approve OmniAgent.`;
+  } else {
+    els.deviceAuthStatus.className = 'device-auth empty';
+    els.deviceAuthStatus.textContent = oauth.configured ? 'GitHub OAuth app is saved. Use device authorization when reconnecting.' : 'OAuth device authorization is not configured.';
+  }
   els.autopilotIntervalInput.value = autopilot.intervalMinutes || 360;
   els.autopilotSettingsBtn.textContent = autopilot.enabled ? 'Disable automatic autopilot' : 'Enable automatic autopilot';
   const scan = (state.repoScans || [])[0];
@@ -448,6 +462,57 @@ async function connectGithub() {
   }
 }
 
+
+async function saveGithubOauth() {
+  const clientId = els.oauthClientIdInput.value.trim();
+  const clientSecret = els.oauthClientSecretInput.value.trim();
+  if (!clientId || !clientSecret) return toast('Enter the OAuth client ID and client secret');
+  els.saveOauthBtn.disabled = true;
+  try {
+    await api('/api/github/oauth/config', { method: 'POST', body: JSON.stringify({ clientId, clientSecret }) });
+    els.oauthClientIdInput.value = '';
+    els.oauthClientSecretInput.value = '';
+    toast('GitHub OAuth app saved encrypted');
+    await refresh();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    els.saveOauthBtn.disabled = false;
+  }
+}
+
+async function pollGithubDevice() {
+  try {
+    const result = await api('/api/github/oauth/device/poll', { method: 'POST', body: '{}' });
+    if (!result.pending) {
+      clearInterval(devicePollTimer);
+      devicePollTimer = null;
+      toast('GitHub connected through OAuth');
+      await refresh();
+    }
+  } catch (error) {
+    clearInterval(devicePollTimer);
+    devicePollTimer = null;
+    toast(error.message);
+    await refresh();
+  }
+}
+
+async function startGithubDeviceAuth() {
+  els.deviceGithubBtn.disabled = true;
+  try {
+    const result = await api('/api/github/oauth/device/start', { method: 'POST', body: '{}' });
+    toast(`Enter ${result.userCode} at github.com/login/device`);
+    await refresh();
+    clearInterval(devicePollTimer);
+    devicePollTimer = setInterval(pollGithubDevice, Math.max(5, Number(result.interval || 5)) * 1000);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    els.deviceGithubBtn.disabled = false;
+  }
+}
+
 async function scanRepositories() {
   els.scanReposBtn.disabled = true;
   els.scanReposBtn.textContent = 'Scanning…';
@@ -530,6 +595,8 @@ async function runSelected() {
 els.refreshBtn.addEventListener('click', refresh);
 els.runBtn.addEventListener('click', runSelected);
 els.connectGithubBtn.addEventListener('click', connectGithub);
+els.saveOauthBtn.addEventListener('click', saveGithubOauth);
+els.deviceGithubBtn.addEventListener('click', startGithubDeviceAuth);
 els.scanReposBtn.addEventListener('click', scanRepositories);
 els.autopilotBtn.addEventListener('click', startAutopilot);
 els.autopilotSettingsBtn.addEventListener('click', toggleAutomaticAutopilot);
