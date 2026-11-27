@@ -69,7 +69,7 @@ const providers = [
   {
     id: 'openai', name: 'OpenAI / Codex', maker: 'OpenAI', kind: 'openai', access: 'API + Codex CLI',
     endpoint: 'https://api.openai.com/v1', defaultModel: '', cliNames: ['codex'],
-    commandTemplate: 'codex exec --sandbox read-only --ask-for-approval never "$OMNI_PROMPT"',
+    commandTemplate: 'codex exec --approve-for-me --skip-git-repo-check -c sandbox_workspace_write.network_access=true "$OMNI_PROMPT" < /dev/null',
     creditRoute: 'OpenAI API balance or the signed-in ChatGPT/Codex plan in the CLI',
     docs: 'https://developers.openai.com/codex/cli', source: 'https://agentatlas.dev/guides/headless-mode-ai-coding-agents/',
     notes: 'Codex CLI supports non-interactive codex exec runs; API use is billed per token.'
@@ -275,7 +275,8 @@ async function scanOneRepository(fullName, auth) {
     scan.description = repo.description || '';
     scan.url = repo.html_url || `https://github.com/${clean}`;
     scan.openIssues = (Array.isArray(issues) ? issues : []).filter(issue => !issue.pull_request).slice(0, 10).map(issue => ({
-      number: issue.number, title: issue.title, url: issue.html_url, labels: (issue.labels || []).map(label => label.name || label).slice(0, 5)
+      number: issue.number, title: issue.title, url: issue.html_url, labels: (issue.labels || []).map(label => label.name || label).slice(0, 5),
+      body: String(issue.body || '').slice(0, 800)
     }));
     scan.openIssueCount = scan.openIssues.length;
     scan.openPrs = (Array.isArray(pulls) ? pulls : []).slice(0, 10).map(pr => ({ number: pr.number, title: pr.title, url: pr.html_url }));
@@ -306,9 +307,10 @@ async function discoverRepositories(auth, explicitRepos = []) {
 }
 
 function buildAutopilotPrompt(repoScan) {
-  const issues = (repoScan.openIssues || []).map(issue => `- #${issue.number}: ${issue.title} (${issue.url})`).join('\n') || '- No open issues returned by the scan.';
+  const issues = (repoScan.openIssues || []).map(issue => `- #${issue.number}: ${issue.title} (${issue.url}) labels=${(issue.labels || []).join(',') || 'none'}\n  ${String(issue.body || '').replace(/\s+/g, ' ').slice(0, 500)}`).join('\n') || '- No open issues returned by the scan.';
   const failing = (repoScan.failingRuns || []).map(run => `- ${run.name || 'workflow'} on ${run.branch || repoScan.defaultBranch}: ${run.title || run.url} (${run.url})`).join('\n') || '- No failing workflow runs returned by the scan.';
-  return `You are an autonomous repository repair agent working through OmniAgent. Work remotely in repository ${repoScan.fullName} (${repoScan.url}).\n\nMission: proactively identify and fix real open issues and failing tests or CI. Thoroughly debug root causes, apply minimal correct patches, run the relevant tests/build checks, and submit a comprehensive pull request for human review. Do not merge the pull request. Do not commit secrets. Use only this agent connection's own account, credits, and permissions.\n\nCurrent scan signals:\nOpen issues:\n${issues}\n\nRecent failing workflow runs:\n${failing}\n\nRequired completion report: root cause, files changed, verification commands and results, pull request URL, and any remaining risks.`;
+  const openPrs = (repoScan.openPrs || []).map(pr => `- #${pr.number}: ${pr.title} (${pr.url})`).join('\n') || '- No open pull requests returned by the scan.';
+  return `You are an autonomous repository repair agent working through OmniAgent. Your current working directory is already a fresh git checkout of ${repoScan.fullName} (${repoScan.url}).\n\nMission: triage the open issues and failing tests or CI, then fix real actionable code problems. Thoroughly debug root causes, apply minimal correct patches, run the relevant tests/build checks, create a descriptive branch, commit the patch, push it, and submit a comprehensive pull request for human review. Do not merge the pull request. Do not commit or print secrets. Use only this agent connection's own account, credits, and permissions.\n\nGitHub authentication is available through GH_TOKEN/GITHUB_TOKEN for gh and git operations when configured. Never echo those variables. If every open item is manual owner work, a release checklist, already covered by an open pull request, or otherwise not actionable in code, do not create a patch or pull request; report why no code change is appropriate.\n\nCurrent scan signals:\nOpen issues:\n${issues}\n\nRecent failing workflow runs:\n${failing}\n\nOpen pull requests:\n${openPrs}\n\nRequired completion report: triage decision, root cause, files changed, verification commands and results, pull request URL when one is created, and any remaining risks.`;
 }
 
 async function performRepositoryScan(options = {}) {
@@ -379,6 +381,39 @@ function startAutopilotMission(scan, options = {}) {
   logActivity('autopilot-started', `Autopilot started ${mission.runIds.length} repository fix run(s)`, { missionId: mission.id, repos: mission.repos });
   saveState();
   return { mission, errors };
+}
+
+function autopilotGitconfigPath() {
+  return path.join(DATA_DIR, 'gitconfig-autopilot');
+}
+
+function writeAutopilotGitconfig() {
+  const file = autopilotGitconfigPath();
+  fs.writeFileSync(file, `[user]\n\tname = OmniAgent\n\temail = omniagent@localhost\n[credential]\n\thelper = \"!f() { test \\\"$1\\\" = get && printf 'username=x-access-token\\\\npassword=%s\\\\n' \\\"$OMNIAGENT_GITHUB_TOKEN\\\"; }; f\"\n`);
+  fs.chmodSync(file, 0o600);
+  return file;
+}
+
+async function prepareAutopilotWorkspace(run) {
+  if (run.origin !== 'repository-autopilot' || !run.repo) return null;
+  const auth = await resolveGithubAuth();
+  if (!auth.token) throw new Error('A GitHub token with repository write and pull request permissions is required before autopilot can patch repositories');
+  const safeRepo = run.repo.replace(/[^a-z0-9_.-]/gi, '-');
+  const workspace = path.join(DATA_DIR, 'workspaces', `${run.id}-${safeRepo}`);
+  fs.rmSync(workspace, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(workspace), { recursive: true });
+  const gitconfig = writeAutopilotGitconfig();
+  const env = {
+    GIT_CONFIG_GLOBAL: gitconfig,
+    OMNIAGENT_GITHUB_TOKEN: auth.token,
+    GH_TOKEN: auth.token,
+    GITHUB_TOKEN: auth.token
+  };
+  await runProcess('git', ['clone', '--depth', '1', `https://github.com/${run.repo}.git`, workspace], { env, timeoutMs: 120000 });
+  run.workspace = workspace;
+  run.gitconfig = gitconfig;
+  updateRun(run);
+  return { workspace, gitconfig, githubToken: auth.token };
 }
 
 async function autopilotSchedulerTick() {
@@ -644,24 +679,32 @@ async function runDevin(conn, prompt) {
   };
 }
 
-function runCli(conn, prompt) {
+function runCli(conn, prompt, context = {}) {
   return new Promise((resolve, reject) => {
     if (!conn.commandTemplate) return reject(new Error('Missing command template'));
     const started = Date.now();
     const childEnv = { ...process.env, OMNI_PROMPT: prompt };
-    delete childEnv.GH_TOKEN;
-    delete childEnv.GITHUB_TOKEN;
+    const connectionSecret = decryptSecret(conn.secret);
+    const credentialEnv = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', gemini: 'GEMINI_API_KEY', xai: 'XAI_API_KEY', kimi: 'MOONSHOT_API_KEY' };
+    if (connectionSecret && credentialEnv[conn.providerId]) childEnv[credentialEnv[conn.providerId]] = connectionSecret;
+    if (context.githubToken) {
+      childEnv.OMNIAGENT_GITHUB_TOKEN = context.githubToken;
+      childEnv.GH_TOKEN = context.githubToken;
+      childEnv.GITHUB_TOKEN = context.githubToken;
+    }
+    if (context.gitconfig) childEnv.GIT_CONFIG_GLOBAL = context.gitconfig;
     const child = spawn('/bin/zsh', ['-lc', conn.commandTemplate], {
       env: childEnv,
-      cwd: ROOT,
+      cwd: context.workspace || ROOT,
       stdio: ['ignore', 'pipe', 'pipe']
     });
     let stdout = '';
     let stderr = '';
+    const timeoutMs = Number(process.env.OMNIAGENT_CLI_TIMEOUT_MS || 10 * 60 * 1000);
     const timeout = setTimeout(() => {
       child.kill('SIGTERM');
-      reject(new Error('CLI timed out after 120 seconds'));
-    }, 120000);
+      reject(new Error(`CLI timed out after ${Math.round(timeoutMs / 60000)} minutes`));
+    }, timeoutMs);
     child.stdout.on('data', d => { stdout += d; if (stdout.length > 500000) child.kill(); });
     child.stderr.on('data', d => { stderr += d; if (stderr.length > 100000) stderr = stderr.slice(-100000); });
     child.on('error', err => { clearTimeout(timeout); reject(err); });
@@ -676,14 +719,14 @@ function runCli(conn, prompt) {
   });
 }
 
-async function executeConnection(conn, prompt) {
+async function executeConnection(conn, prompt, context = {}) {
   if (conn.enabled === false) throw new Error('Connection disabled');
   if (conn.budgetUsd && monthCost(conn.id) >= conn.budgetUsd) throw new Error('Monthly budget cap reached');
   if (conn.kind === 'openai') return runOpenAICompatible(conn, prompt);
   if (conn.kind === 'anthropic') return runAnthropic(conn, prompt);
   if (conn.kind === 'gemini') return runGemini(conn, prompt);
   if (conn.kind === 'devin') return runDevin(conn, prompt);
-  if (conn.kind === 'cli') return runCli(conn, prompt);
+  if (conn.kind === 'cli') return runCli(conn, prompt, context);
   if (conn.kind === 'webhook') return runWebhook(conn, prompt);
   if (conn.kind === 'manual') return { output: 'Manual handoff recorded. Copy the prompt into this agent, then paste the result back into OmniAgent.', usage: null };
   throw new Error(`Unsupported connection kind: ${conn.kind}`);
@@ -700,18 +743,20 @@ async function executeRun(run) {
   updateRun(run);
   logActivity('run-started', `Run started in ${run.mode} mode`, { runId: run.id });
   const selected = state.connections.filter(c => run.connectionIds.includes(c.id));
+  const executionContext = await prepareAutopilotWorkspace(run) || {};
   const executeOne = async (conn, prompt) => {
     const started = Date.now();
     const result = { connectionId: conn.id, label: conn.label, status: 'running', startedAt: now() };
     run.results.push(result);
     updateRun(run);
     try {
-      const response = await executeConnection(conn, prompt);
+      const response = await executeConnection(conn, prompt, executionContext);
       result.status = 'completed';
       result.output = response.output;
       result.usage = response.usage || null;
       result.costUsd = estimateCost(conn, response.usage);
-      result.externalUrl = response.externalUrl || null;
+      const pullRequestUrl = typeof response.output === 'string' ? response.output.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0] : null;
+      result.externalUrl = response.externalUrl || pullRequestUrl || null;
       result.durationMs = Date.now() - started;
       result.completedAt = now();
     } catch (error) {
@@ -743,7 +788,7 @@ async function executeRun(run) {
       const synthesisPrompt = `You are the coordinator for a multi-agent team. Compare these independent answers, identify agreement/disagreement, and produce the best final answer with action items.\n\nOriginal task:\n${run.prompt}\n\nAnswers:\n${answers}`;
       const started = Date.now();
       try {
-        const response = await executeConnection(judge, synthesisPrompt);
+        const response = await executeConnection(judge, synthesisPrompt, executionContext);
         run.synthesis = {
           connectionId: judge.id,
           label: judge.label,
@@ -763,6 +808,15 @@ async function executeRun(run) {
   run.status = failures === run.results.length && run.results.length ? 'failed' : 'completed';
   run.completedAt = now();
   updateRun(run);
+  if (run.missionId) {
+    const mission = (state.missions || []).find(m => m.id === run.missionId);
+    if (mission) {
+      const missionRuns = (mission.runIds || []).map(id => state.runs.find(r => r.id === id)).filter(Boolean);
+      mission.status = missionRuns.every(r => ['completed', 'failed'].includes(r.status)) ? (missionRuns.some(r => r.status === 'completed') ? 'completed' : 'failed') : 'running';
+      mission.updatedAt = now();
+      saveState();
+    }
+  }
   logActivity(run.status === 'failed' ? 'run-failed' : 'run-completed', `Run ${run.status} with ${run.results.length} agent result(s)`, { runId: run.id });
 }
 
