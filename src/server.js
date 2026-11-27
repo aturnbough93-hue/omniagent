@@ -224,9 +224,49 @@ function runProcess(command, args = [], options = {}) {
   });
 }
 
+async function githubOauthTokenRequest(params) {
+  return fetchJson('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(params).toString()
+  }, 15000);
+}
+
+async function refreshGithubTokenIfNeeded() {
+  const oauth = state.integrations?.githubOauth;
+  const expiresAt = Date.parse(state.integrations?.github?.expiresAt || 0) || 0;
+  const refreshToken = decryptSecret(oauth?.refreshSecret);
+  if (!oauth?.clientId || !refreshToken || !expiresAt || Date.now() < expiresAt - 300000) return;
+  try {
+    const params = {
+      client_id: oauth.clientId,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken
+    };
+    const clientSecret = decryptSecret(oauth.clientSecret);
+    if (clientSecret) params.client_secret = clientSecret;
+    const data = await githubOauthTokenRequest(params);
+    if (!data.access_token) throw new Error(data.error_description || data.error || 'GitHub token refresh failed');
+    state.integrations.github = {
+      secret: encryptSecret(data.access_token),
+      updatedAt: now(),
+      expiresAt: data.expires_in ? new Date(Date.now() + Number(data.expires_in) * 1000).toISOString() : '',
+      scope: data.scope || state.integrations.github?.scope || ''
+    };
+    if (data.refresh_token) oauth.refreshSecret = encryptSecret(data.refresh_token);
+    githubAuthCache = { at: 0, value: null };
+    logActivity('github-token-refreshed', 'GitHub OAuth access token refreshed');
+    saveState();
+  } catch (error) {
+    logActivity('github-token-refresh-failed', `GitHub OAuth token refresh failed: ${error.message}`);
+    saveState();
+  }
+}
+
 let githubAuthCache = { at: 0, value: null };
 async function resolveGithubAuth() {
   if (Date.now() - githubAuthCache.at < 30000 && githubAuthCache.value) return githubAuthCache.value;
+  await refreshGithubTokenIfNeeded();
   const saved = decryptSecret(state.integrations?.github?.secret);
   if (saved) {
     githubAuthCache = { at: Date.now(), value: { token: saved, source: 'saved token', connected: true } };
@@ -903,6 +943,12 @@ async function handleApi(req, res, pathname) {
         })
       })),
       github: { connected: githubAuth.connected, source: githubAuth.source },
+      githubOauth: {
+        configured: Boolean(state.integrations?.githubOauth?.clientId),
+        authorizationPending: Boolean(state.integrations?.githubOauth?.device?.deviceSecret),
+        userCode: state.integrations?.githubOauth?.device?.userCode || '',
+        verificationUri: state.integrations?.githubOauth?.device?.verificationUri || ''
+      },
       autopilot: state.settings?.autopilot || { enabled: false, intervalMinutes: 360, cooldownHours: 24, connectionIds: [] },
       capabilities: {
         apiAgents: providers.filter(p => ['openai', 'anthropic', 'gemini', 'devin'].includes(p.kind)).length,
@@ -931,6 +977,79 @@ async function handleApi(req, res, pathname) {
     logActivity('github-disconnected', 'Saved GitHub token removed');
     saveState();
     return jsonResponse(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/github/oauth/config') {
+    const body = await readBody(req);
+    const clientId = String(body.clientId || '').trim();
+    const clientSecret = String(body.clientSecret || '').trim();
+    if (!clientId) return jsonResponse(res, 400, { ok: false, error: 'OAuth client ID is required' });
+    state.integrations = state.integrations || {};
+    state.integrations.githubOauth = {
+      ...(state.integrations.githubOauth || {}),
+      clientId,
+      updatedAt: now()
+    };
+    if (clientSecret) state.integrations.githubOauth.clientSecret = encryptSecret(clientSecret);
+    logActivity('github-oauth-configured', 'GitHub OAuth app credentials saved encrypted');
+    saveState();
+    return jsonResponse(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/github/oauth/device/start') {
+    const oauth = state.integrations?.githubOauth;
+    if (!oauth?.clientId) return jsonResponse(res, 400, { ok: false, error: 'Save GitHub OAuth app credentials first' });
+    try {
+      const data = await fetchJson('https://github.com/login/device/code', {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ client_id: oauth.clientId, scope: 'repo workflow offline_access' }).toString()
+      }, 15000);
+      if (!data.device_code) throw new Error(data.error_description || data.error || 'GitHub did not return a device code');
+      oauth.device = {
+        deviceSecret: encryptSecret(data.device_code),
+        userCode: data.user_code,
+        verificationUri: data.verification_uri || 'https://github.com/login/device',
+        expiresAt: new Date(Date.now() + Number(data.expires_in || 900) * 1000).toISOString(),
+        interval: Number(data.interval || 5)
+      };
+      logActivity('github-device-started', 'GitHub OAuth device authorization started');
+      saveState();
+      return jsonResponse(res, 200, { ok: true, userCode: data.user_code, verificationUri: oauth.device.verificationUri, expiresAt: oauth.device.expiresAt, interval: oauth.device.interval });
+    } catch (error) {
+      return jsonResponse(res, 400, { ok: false, error: String(error.message || error) });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/github/oauth/device/poll') {
+    const oauth = state.integrations?.githubOauth;
+    const deviceCode = decryptSecret(oauth?.device?.deviceSecret);
+    if (!oauth?.clientId || !deviceCode) return jsonResponse(res, 400, { ok: false, error: 'Start GitHub device authorization first' });
+    if (Date.now() > Date.parse(oauth.device.expiresAt || 0)) return jsonResponse(res, 400, { ok: false, error: 'Device authorization expired; start it again' });
+    const params = {
+      client_id: oauth.clientId,
+      device_code: deviceCode,
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code'
+    };
+    const data = await githubOauthTokenRequest(params).catch(error => ({ error: 'network_error', error_description: error.message }));
+    if (!data.access_token) {
+      if (['authorization_pending', 'slow_down'].includes(data.error)) {
+        return jsonResponse(res, 202, { ok: true, pending: true, error: data.error_description || data.error });
+      }
+      return jsonResponse(res, 400, { ok: false, error: data.error_description || data.error || 'Authorization not complete' });
+    }
+    state.integrations.github = {
+      secret: encryptSecret(data.access_token),
+      updatedAt: now(),
+      expiresAt: data.expires_in ? new Date(Date.now() + Number(data.expires_in) * 1000).toISOString() : '',
+      scope: data.scope || ''
+    };
+    if (data.refresh_token) oauth.refreshSecret = encryptSecret(data.refresh_token);
+    delete oauth.device;
+    githubAuthCache = { at: 0, value: null };
+    logActivity('github-connected', 'GitHub OAuth user access token saved encrypted');
+    saveState();
+    return jsonResponse(res, 200, { ok: true, github: { connected: true, source: 'GitHub OAuth user token' }, scope: data.scope || '' });
   }
 
   if (req.method === 'POST' && pathname === '/api/repos/scan') {
