@@ -110,6 +110,16 @@
             <input id="githubTokenInput" type="password" autocomplete="off" placeholder="Stored encrypted; local gh/env auth is used automatically when available">
           </label>
           <button id="connectGithubBtn" class="ghost">Save GitHub token</button>
+          <label>
+            <span>OAuth app client ID</span>
+            <input id="oauthClientIdInput" autocomplete="off" placeholder="GitHub OAuth app client ID">
+          </label>
+          <label>
+            <span>OAuth app client secret</span>
+            <input id="oauthClientSecretInput" type="password" autocomplete="off" placeholder="Stored encrypted">
+          </label>
+          <button id="saveOauthBtn" class="ghost">Save OAuth app</button>
+          <button id="deviceGithubBtn" class="ghost">Authorize GitHub device</button>
           <button id="scanReposBtn" class="primary">Scan repositories</button>
           <button id="autopilotBtn" class="primary">Start autopilot</button>
           <label class="interval-field">
@@ -118,6 +128,7 @@
           </label>
           <button id="autopilotSettingsBtn" class="ghost">Enable automatic autopilot</button>
         </div>
+        <div id="deviceAuthStatus" class="device-auth empty">OAuth device authorization is not active.</div>
         <div id="repoScanSummary" class="repo-summary empty">No repository scan yet.</div>
         <div id="reposList" class="repos-list"></div>
         <div id="missionsList" class="missions-list"></div>
