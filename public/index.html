@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OmniAgent — multi-agent control plane</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">Ω</div>
+        <div>
+          <h1>OmniAgent</h1>
+          <p>One console. Every agent's own credits.</p>
+        </div>
+      </div>
+      <nav>
+        <a href="#command" class="active">Command</a>
+        <a href="#connections">Connections</a>
+        <a href="#catalog">Agent catalog</a>
+        <a href="#activity">Activity</a>
+      </nav>
+      <div class="sidebar-note">
+        <strong>Coverage model</strong>
+        <span>API agents run synchronously, CLI agents use their signed-in subscriptions, and closed browser-only agents become tracked manual handoffs.</span>
+      </div>
+    </aside>
+
+    <main>
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Multi-agent operations</p>
+          <h2>Control API agents, CLI agents, and delegated bots from one runbook.</h2>
+          <p class="hero-copy">OmniAgent does not move spend into one wallet. Each connection keeps its own provider balance, subscription entitlement, ACU budget, or manual account. OmniAgent coordinates the work, records usage, and enforces per-agent caps.</p>
+        </div>
+        <div class="hero-actions">
+          <button id="refreshBtn" class="ghost">Refresh</button>
+          <button id="newConnectionBtn" class="primary">Connect agent</button>
+        </div>
+      </header>
+
+      <section class="metrics" id="metrics"></section>
+
+      <section id="command" class="panel command-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Orchestrate</p>
+            <h3>Run one task across your agent team</h3>
+          </div>
+          <span id="serverStatus" class="status-pill">loading</span>
+        </div>
+
+        <label class="field-label" for="promptInput">Task prompt</label>
+        <textarea id="promptInput" rows="7" placeholder="Example: Review the product plan, identify implementation risks, and produce a ranked action list."></textarea>
+
+        <div class="orchestration-grid">
+          <label>
+            <span>Mode</span>
+            <select id="modeInput">
+              <option value="parallel">Parallel — compare independent answers</option>
+              <option value="pipeline">Pipeline — each agent improves the prior result</option>
+              <option value="consensus">Consensus — compare, then synthesize with a judge</option>
+            </select>
+          </label>
+          <label>
+            <span>Judge for consensus</span>
+            <select id="judgeInput"><option value="">Choose after connecting agents</option></select>
+          </label>
+        </div>
+
+        <div class="agent-picker-heading">
+          <span>Choose agents</span>
+          <small>Only real configured connections appear here.</small>
+        </div>
+        <div id="agentPicker" class="agent-picker empty">No agents connected yet.</div>
+
+        <div class="run-actions">
+          <button id="runBtn" class="primary large">Run selected agents</button>
+          <span id="runHint">CLI commands receive the prompt as <code>OMNI_PROMPT</code>.</span>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Live runs</p>
+            <h3>Results and delegations</h3>
+          </div>
+        </div>
+        <div id="runsList" class="runs-list empty">No runs yet.</div>
+      </section>
+
+      <section id="connections" class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Connections</p>
+            <h3>Connected agents and credit controls</h3>
+          </div>
+          <button id="newConnectionBtn2" class="ghost">Add connection</button>
+        </div>
+        <div id="connectionsList" class="connections-list empty">No connections yet. Connect an API key, local CLI, Devin API, or manual agent.</div>
+      </section>
+
+      <section id="catalog" class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Market coverage</p>
+            <h3>Agent catalog and integration paths</h3>
+          </div>
+        </div>
+        <div class="notice">
+          “Every agent on the market” is not one uniform API surface. This catalog separates direct API agents, local CLI agents that use their own subscriptions, delegating agents such as Devin, and closed browser-only products that require manual handoff. Custom OpenAI-compatible endpoints and custom CLIs cover new vendors.
+        </div>
+        <div id="catalogList" class="catalog-grid"></div>
+      </section>
+
+      <section id="activity" class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Audit trail</p>
+            <h3>Activity</h3>
+          </div>
+        </div>
+        <div id="activityList" class="activity-list empty">No activity yet.</div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="connectionDialog">
+    <form id="connectionForm" method="dialog">
+      <div class="dialog-heading">
+        <div>
+          <p class="eyebrow">Connect agent</p>
+          <h3 id="dialogTitle">New connection</h3>
+        </div>
+        <button type="button" id="closeDialog" class="icon-btn">×</button>
+      </div>
+      <input type="hidden" id="connectionId">
+      <label><span>Provider / agent</span><select id="providerInput"></select></label>
+      <label id="transportRow"><span>Connection method</span><select id="transportInput"></select></label>
+      <label><span>Display name</span><input id="labelInput" placeholder="Claude Code on this Mac"></label>
+      <label id="apiKeyRow"><span>API key / token</span><input id="apiKeyInput" type="password" autocomplete="off" placeholder="Stored encrypted on this machine"></label>
+      <label id="baseUrlRow"><span>Base URL</span><input id="baseUrlInput" placeholder="https://api.example.com/v1"></label>
+      <label id="modelRow"><span>Model</span><input id="modelInput" placeholder="Provider model identifier"></label>
+      <label id="commandRow"><span>CLI command template</span><input id="commandInput" placeholder='claude -p "$OMNI_PROMPT"'></label>
+      <div class="form-grid">
+        <label><span>Monthly cap USD</span><input id="budgetInput" type="number" min="0" step="0.01" placeholder="0 = no cap"></label>
+        <label><span>Max output tokens</span><input id="maxTokensInput" type="number" min="1" step="1" value="1200"></label>
+        <label><span>Input $ / 1M tokens</span><input id="inputCostInput" type="number" min="0" step="0.01" placeholder="optional"></label>
+        <label><span>Output $ / 1M tokens</span><input id="outputCostInput" type="number" min="0" step="0.01" placeholder="optional"></label>
+      </div>
+      <label id="acuRow"><span>Devin max ACU limit</span><input id="maxAcuInput" type="number" min="0" step="1" placeholder="optional"></label>
+      <p id="providerHelp" class="provider-help"></p>
+      <div class="dialog-actions">
+        <button type="button" id="cancelDialog" class="ghost">Cancel</button>
+        <button type="submit" class="primary">Save connection</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

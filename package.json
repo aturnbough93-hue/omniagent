@@ -1,0 +1,14 @@
+{
+  "name": "omniagent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Multi-agent control plane for API, CLI, and delegated agents",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "start": "node src/server.js",
+    "check": "node --check src/server.js && node --check public/app.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

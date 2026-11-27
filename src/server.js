@@ -1,0 +1,744 @@
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, execSync } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+const DIST = path.join(ROOT, 'dist');
+const DATA_DIR = process.env.OMNIAGENT_DATA_DIR || path.join(process.env.HOME || ROOT, '.omniagent');
+const DATA_FILE = path.join(DATA_DIR, 'data.json');
+const KEY_FILE = path.join(DATA_DIR, 'secret.key');
+const PORT = Number(process.env.PORT || 4173);
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function loadKey() {
+  if (!fs.existsSync(KEY_FILE)) {
+    fs.writeFileSync(KEY_FILE, crypto.randomBytes(32).toString('base64'), { mode: 0o600 });
+  }
+  return Buffer.from(fs.readFileSync(KEY_FILE, 'utf8').trim(), 'base64');
+}
+const MACHINE_KEY = loadKey();
+
+function encryptSecret(value) {
+  if (!value) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', MACHINE_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(String(value), 'utf8'), cipher.final()]);
+  return { iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: encrypted.toString('base64') };
+}
+
+function decryptSecret(payload) {
+  if (!payload) return '';
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', MACHINE_KEY, Buffer.from(payload.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
+    return Buffer.concat([decipher.update(Buffer.from(payload.data, 'base64')), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+const emptyState = { connections: [], runs: [], activity: [] };
+function loadState() {
+  try {
+    return { ...emptyState, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) };
+  } catch {
+    return structuredClone(emptyState);
+  }
+}
+let state = loadState();
+function saveState() {
+  const tmp = DATA_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.renameSync(tmp, DATA_FILE);
+}
+
+function id(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+function now() { return new Date().toISOString(); }
+function logActivity(type, message, meta = {}) {
+  state.activity.unshift({ id: id('evt'), at: now(), type, message, meta });
+  state.activity = state.activity.slice(0, 300);
+  saveState();
+}
+
+const providers = [
+  {
+    id: 'openai', name: 'OpenAI / Codex', maker: 'OpenAI', kind: 'openai', access: 'API + Codex CLI',
+    endpoint: 'https://api.openai.com/v1', defaultModel: '', cliNames: ['codex'],
+    commandTemplate: 'codex exec --sandbox read-only --ask-for-approval never "$OMNI_PROMPT"',
+    creditRoute: 'OpenAI API balance or the signed-in ChatGPT/Codex plan in the CLI',
+    docs: 'https://developers.openai.com/codex/cli', source: 'https://agentatlas.dev/guides/headless-mode-ai-coding-agents/',
+    notes: 'Codex CLI supports non-interactive codex exec runs; API use is billed per token.'
+  },
+  {
+    id: 'anthropic', name: 'Claude / Claude Code', maker: 'Anthropic', kind: 'anthropic', access: 'API + Claude Code CLI',
+    endpoint: 'https://api.anthropic.com', defaultModel: '', cliNames: ['claude'],
+    commandTemplate: 'claude -p "$OMNI_PROMPT" --output-format text',
+    creditRoute: 'Anthropic API balance or the signed-in Claude subscription in Claude Code',
+    docs: 'https://code.claude.com/docs/en/headless', source: 'https://code.claude.com/docs/en/headless',
+    notes: 'Claude Code headless mode uses claude -p and inherits local authentication.'
+  },
+  {
+    id: 'gemini', name: 'Gemini / Gemini CLI', maker: 'Google', kind: 'gemini', access: 'API + Gemini CLI',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: '', cliNames: ['gemini'],
+    commandTemplate: 'gemini -p "$OMNI_PROMPT"',
+    creditRoute: 'Gemini API billing or the signed-in Google/Gemini CLI entitlement',
+    docs: 'https://geminicli.com/docs/cli/cli-reference/', source: 'https://geminicli.com/docs/cli/cli-reference/',
+    notes: 'Gemini CLI supports gemini -p for one-shot headless prompts.'
+  },
+  {
+    id: 'xai', name: 'Grok / Grok Build', maker: 'xAI', kind: 'openai', access: 'OpenAI-compatible API',
+    endpoint: 'https://api.x.ai/v1', defaultModel: '', cliNames: [],
+    commandTemplate: '', creditRoute: 'xAI API token balance',
+    docs: 'https://docs.x.ai/developers/pricing', source: 'https://docs.x.ai/developers/pricing',
+    notes: 'xAI publishes OpenAI-compatible chat completion pricing for Grok and Grok Build models.'
+  },
+  {
+    id: 'kimi', name: 'Kimi / Kimi Code', maker: 'Moonshot AI', kind: 'openai', access: 'OpenAI-compatible API + CLI',
+    endpoint: 'https://api.moonshot.ai/v1', defaultModel: '', cliNames: ['kimi'],
+    commandTemplate: 'kimi -p "$OMNI_PROMPT"',
+    creditRoute: 'Moonshot API balance or signed-in Kimi Code plan',
+    docs: 'https://platform.moonshot.ai/docs', source: 'https://plan2api.com/claude-code-alternative',
+    notes: 'Kimi tooling is commonly configured through an OpenAI-compatible endpoint.'
+  },
+  {
+    id: 'devin', name: 'Devin', maker: 'Cognition AI', kind: 'devin', access: 'Devin API sessions',
+    endpoint: 'https://api.devin.ai', defaultModel: '', cliNames: [],
+    commandTemplate: '', creditRoute: 'Devin ACUs / organization usage credits',
+    docs: 'https://docs.devin.ai/api-reference/v1/sessions/create-a-new-devin-session', source: 'https://docs.devin.ai/api-reference/v1/sessions/create-a-new-devin-session',
+    notes: 'Creates a real Devin session and returns its URL; it is a delegating agent rather than a synchronous text model.'
+  },
+  {
+    id: 'cursor', name: 'Cursor Agent', maker: 'Anysphere', kind: 'cli', access: 'Cursor CLI / editor subscription',
+    endpoint: '', defaultModel: '', cliNames: ['agent', 'cursor-agent', 'cursor'],
+    commandTemplate: 'agent -p "$OMNI_PROMPT"',
+    creditRoute: 'Cursor plan usage included in the signed-in desktop/CLI account',
+    docs: 'https://cursor.com/docs', source: 'https://agentatlas.dev/guides/headless-mode-ai-coding-agents/',
+    notes: 'Cursor does not expose a general public agent API; the CLI/editor entitlement is the integration path.'
+  },
+  {
+    id: 'copilot', name: 'GitHub Copilot CLI', maker: 'GitHub', kind: 'cli', access: 'Copilot CLI subscription',
+    endpoint: '', defaultModel: '', cliNames: ['copilot'],
+    commandTemplate: 'copilot -p "$OMNI_PROMPT"',
+    creditRoute: 'GitHub Copilot plan entitlement in the signed-in CLI',
+    docs: 'https://docs.github.com/copilot', source: 'https://agentatlas.dev/guides/headless-mode-ai-coding-agents/',
+    notes: 'Copilot CLI supports copilot -p for scripts when installed and authenticated.'
+  },
+  {
+    id: 'deepseek', name: 'DeepSeek', maker: 'DeepSeek', kind: 'openai', access: 'OpenAI-compatible API',
+    endpoint: 'https://api.deepseek.com/v1', defaultModel: '', cliNames: [],
+    commandTemplate: '', creditRoute: 'DeepSeek API token balance',
+    docs: 'https://api-docs.deepseek.com/', source: 'https://api-docs.deepseek.com/',
+    notes: 'OpenAI-compatible API adapter.'
+  },
+  {
+    id: 'mistral', name: 'Mistral / Le Chat', maker: 'Mistral AI', kind: 'openai', access: 'OpenAI-compatible API',
+    endpoint: 'https://api.mistral.ai/v1', defaultModel: '', cliNames: [],
+    commandTemplate: '', creditRoute: 'Mistral API token balance',
+    docs: 'https://docs.mistral.ai/', source: 'https://docs.mistral.ai/',
+    notes: 'OpenAI-compatible API adapter.'
+  },
+  {
+    id: 'openrouter', name: 'OpenRouter', maker: 'OpenRouter', kind: 'openai', access: 'Unified OpenAI-compatible API',
+    endpoint: 'https://openrouter.ai/api/v1', defaultModel: '', cliNames: [],
+    commandTemplate: '', creditRoute: 'OpenRouter credit balance',
+    docs: 'https://openrouter.ai/docs', source: 'https://openrouter.ai/docs',
+    notes: 'A single key can route many model families, but it is an aggregator rather than the vendors\' own agent bots.'
+  },
+  {
+    id: 'opencode', name: 'OpenCode', maker: 'Anomaly', kind: 'cli', access: 'CLI harness for many providers',
+    endpoint: '', defaultModel: '', cliNames: ['opencode'],
+    commandTemplate: 'opencode run "$OMNI_PROMPT"',
+    creditRoute: 'Whichever provider key/plan OpenCode is configured to use',
+    docs: 'https://opencode.ai/docs/', source: 'https://caprock.dev/guides/ai-coding-agents/',
+    notes: 'Open-source harness; useful as a local agent runner, not a model credit provider itself.'
+  },
+  {
+    id: 'custom-openai', name: 'Custom OpenAI-compatible endpoint', maker: 'Any provider', kind: 'openai', access: 'Custom API',
+    endpoint: '', defaultModel: '', cliNames: [], commandTemplate: '',
+    creditRoute: 'The connected provider\'s own API balance', docs: '', source: '',
+    notes: 'Use this for additional providers, enterprise gateways, local model servers, or new market entrants.'
+  },
+  {
+    id: 'custom-webhook', name: 'Custom webhook bot', maker: 'Any vendor', kind: 'webhook', access: 'HTTP bot endpoint',
+    endpoint: '', defaultModel: '', cliNames: [], commandTemplate: '',
+    creditRoute: 'The bot endpoint\'s own vendor account or usage credit pool', docs: '', source: '',
+    notes: 'POSTs JSON with the prompt to a vendor, internal automation, or bot endpoint and reads output/text/message/result from the response.'
+  },
+  {
+    id: 'custom-cli', name: 'Custom CLI agent', maker: 'Any vendor', kind: 'cli', access: 'Local CLI subscription',
+    endpoint: '', defaultModel: '', cliNames: [], commandTemplate: 'your-agent -p "$OMNI_PROMPT"',
+    creditRoute: 'The signed-in CLI vendor account', docs: '', source: '',
+    notes: 'Add any agent CLI that accepts a prompt. The prompt is exposed to the command as OMNI_PROMPT.'
+  },
+  {
+    id: 'manual', name: 'Manual / browser-only agent', maker: 'Any vendor', kind: 'manual', access: 'Manual handoff',
+    endpoint: '', defaultModel: '', cliNames: [], commandTemplate: '',
+    creditRoute: 'The vendor account used manually in a browser', docs: '', source: '',
+    notes: 'For closed agents with no API or CLI. OmniAgent tracks the assignment and result but cannot automate usage.'
+  }
+];
+
+function detectCli(command) {
+  if (!command) return null;
+  try {
+    return execSync(`command -v ${JSON.stringify(command)}`, { encoding: 'utf8', shell: '/bin/zsh', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+function cliStatus() {
+  const names = new Set();
+  providers.forEach(p => (p.cliNames || []).forEach(c => names.add(c)));
+  return [...names].map(name => {
+    const path = detectCli(name);
+    return { name, installed: Boolean(path), path };
+  });
+}
+
+function resolveConnectionKind(provider, transport) {
+  const remoteKinds = ['openai', 'anthropic', 'gemini', 'devin', 'webhook'];
+  const cliCapable = provider.kind === 'cli' || (provider.cliNames || []).length > 0;
+  if (transport === 'cli' && cliCapable) return 'cli';
+  if (transport === 'api' && remoteKinds.includes(provider.kind)) return provider.kind;
+  if (transport === 'manual' && provider.kind === 'manual') return 'manual';
+  return provider.kind;
+}
+
+function publicConnection(conn) {
+  const provider = providers.find(p => p.id === conn.providerId) || {};
+  return {
+    id: conn.id, providerId: conn.providerId, label: conn.label, kind: conn.kind,
+    baseUrl: conn.baseUrl, model: conn.model, commandTemplate: conn.commandTemplate,
+    budgetUsd: conn.budgetUsd || 0, inputCostPerMillion: conn.inputCostPerMillion || 0,
+    outputCostPerMillion: conn.outputCostPerMillion || 0, maxTokens: conn.maxTokens || 1200,
+    enabled: conn.enabled !== false, hasSecret: Boolean(conn.secret), createdAt: conn.createdAt, updatedAt: conn.updatedAt,
+    provider: { name: provider.name, maker: provider.maker, access: provider.access, creditRoute: provider.creditRoute, docs: provider.docs }
+  };
+}
+
+function jsonResponse(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 2_000_000) { reject(new Error('Request too large')); req.destroy(); }
+    });
+    req.on('end', () => {
+      if (!body) return resolve({});
+      try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function monthCost(connectionId) {
+  const month = new Date().toISOString().slice(0, 7);
+  return state.runs
+    .filter(r => (r.createdAt || '').startsWith(month))
+    .reduce((sum, run) => {
+      const resultCost = (run.results || [])
+        .filter(r => r.connectionId === connectionId)
+        .reduce((inner, r) => inner + (Number(r.costUsd) || 0), 0);
+      const synthesisCost = run.synthesis?.connectionId === connectionId ? Number(run.synthesis.costUsd) || 0 : 0;
+      return sum + resultCost + synthesisCost;
+    }, 0);
+}
+
+function estimateCost(conn, usage) {
+  if (!usage) return 0;
+  const input = usage.prompt_tokens ?? usage.input_tokens ?? usage.inputTokens ?? 0;
+  const output = usage.completion_tokens ?? usage.output_tokens ?? usage.outputTokens ?? 0;
+  return (input / 1e6) * (conn.inputCostPerMillion || 0) + (output / 1e6) * (conn.outputCostPerMillion || 0);
+}
+
+function normalizeOpenAIUsage(usage) {
+  if (!usage) return null;
+  return {
+    prompt_tokens: usage.prompt_tokens || 0,
+    completion_tokens: usage.completion_tokens || 0,
+    total_tokens: usage.total_tokens || 0
+  };
+}
+
+async function fetchJson(url, options = {}, timeoutMs = 120000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const text = await response.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    if (!response.ok) {
+      const detail = data.error?.message || data.message || data.detail || text.slice(0, 500);
+      throw new Error(`${response.status} ${response.statusText}: ${detail}`);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function joinUrl(base, suffix) {
+  return `${String(base || '').replace(/\/+$/, '')}${suffix}`;
+}
+
+async function runOpenAICompatible(conn, prompt) {
+  const key = decryptSecret(conn.secret);
+  if (!key) throw new Error('Missing API key');
+  if (!conn.baseUrl) throw new Error('Missing base URL');
+  if (!conn.model) throw new Error('Missing model');
+  const body = {
+    model: conn.model,
+    messages: [{ role: 'user', content: prompt }],
+    max_tokens: conn.maxTokens || 1200
+  };
+  let data;
+  try {
+    data = await fetchJson(joinUrl(conn.baseUrl, '/chat/completions'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify(body)
+    });
+  } catch (error) {
+    if (!/max_tokens|max_completion/i.test(String(error.message))) throw error;
+    delete body.max_tokens;
+    data = await fetchJson(joinUrl(conn.baseUrl, '/chat/completions'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify(body)
+    });
+  }
+  const choice = data.choices?.[0];
+  return {
+    output: choice?.message?.content || choice?.text || data.output_text || JSON.stringify(data),
+    usage: normalizeOpenAIUsage(data.usage),
+    rawId: data.id || null
+  };
+}
+
+async function runAnthropic(conn, prompt) {
+  const key = decryptSecret(conn.secret);
+  if (!key) throw new Error('Missing API key');
+  if (!conn.model) throw new Error('Missing model');
+  const anthropicBase = String(conn.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
+  const messagesUrl = anthropicBase.endsWith('/v1') ? `${anthropicBase}/messages` : `${anthropicBase}/v1/messages`;
+  const data = await fetchJson(messagesUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01'
+    },
+    body: JSON.stringify({
+      model: conn.model,
+      max_tokens: conn.maxTokens || 1200,
+      messages: [{ role: 'user', content: prompt }]
+    })
+  });
+  return {
+    output: (data.content || []).map(part => part.text || '').join('\n').trim() || JSON.stringify(data),
+    usage: {
+      prompt_tokens: data.usage?.input_tokens || 0,
+      completion_tokens: data.usage?.output_tokens || 0,
+      total_tokens: (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0)
+    },
+    rawId: data.id || null
+  };
+}
+
+async function runGemini(conn, prompt) {
+  const key = decryptSecret(conn.secret);
+  if (!key) throw new Error('Missing API key');
+  if (!conn.model) throw new Error('Missing model');
+  const base = (conn.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+  const model = String(conn.model).replace(/^models\//, '');
+  const data = await fetchJson(`${base}/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] })
+  });
+  const usage = data.usageMetadata ? {
+    prompt_tokens: data.usageMetadata.promptTokenCount || 0,
+    completion_tokens: data.usageMetadata.candidatesTokenCount || 0,
+    total_tokens: data.usageMetadata.totalTokenCount || 0
+  } : null;
+  return {
+    output: (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('\n').trim() || JSON.stringify(data),
+    usage,
+    rawId: data.responseId || null
+  };
+}
+
+async function runWebhook(conn, prompt) {
+  if (!conn.baseUrl) throw new Error('Missing webhook URL');
+  const key = decryptSecret(conn.secret);
+  const headers = { 'content-type': 'application/json' };
+  if (key) headers.authorization = key.startsWith('Bearer ') ? key : `Bearer ${key}`;
+  const data = await fetchJson(conn.baseUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ prompt, source: 'omniagent', connection: conn.label, sent_at: now() })
+  });
+  return {
+    output: data.output || data.text || data.message || data.result || data.answer || JSON.stringify(data),
+    usage: normalizeOpenAIUsage(data.usage),
+    externalUrl: data.url || data.session_url || null,
+    rawId: data.id || data.run_id || data.session_id || null
+  };
+}
+
+async function runDevin(conn, prompt) {
+  const key = decryptSecret(conn.secret);
+  if (!key) throw new Error('Missing Devin API key');
+  const base = (conn.baseUrl || 'https://api.devin.ai').replace(/\/+$/, '');
+  const data = await fetchJson(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify({
+      prompt,
+      title: `OmniAgent delegation ${new Date().toLocaleString()}`,
+      tags: ['omniagent'],
+      max_acu_limit: conn.maxAcuLimit || undefined
+    })
+  });
+  return {
+    output: `Devin session started: ${data.url || data.session_id}`,
+    usage: null,
+    externalUrl: data.url || null,
+    rawId: data.session_id || null
+  };
+}
+
+function runCli(conn, prompt) {
+  return new Promise((resolve, reject) => {
+    if (!conn.commandTemplate) return reject(new Error('Missing command template'));
+    const started = Date.now();
+    const child = spawn('/bin/zsh', ['-lc', conn.commandTemplate], {
+      env: { ...process.env, OMNI_PROMPT: prompt },
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    const timeout = setTimeout(() => {
+      child.kill('SIGTERM');
+      reject(new Error('CLI timed out after 120 seconds'));
+    }, 120000);
+    child.stdout.on('data', d => { stdout += d; if (stdout.length > 500000) child.kill(); });
+    child.stderr.on('data', d => { stderr += d; if (stderr.length > 100000) stderr = stderr.slice(-100000); });
+    child.on('error', err => { clearTimeout(timeout); reject(err); });
+    child.on('close', code => {
+      clearTimeout(timeout);
+      if (code === 0) {
+        resolve({ output: stdout.trim() || '(command completed with no stdout)', usage: null, durationMs: Date.now() - started });
+      } else {
+        reject(new Error(`CLI exited ${code}: ${(stderr || stdout).trim().slice(0, 1000)}`));
+      }
+    });
+  });
+}
+
+async function executeConnection(conn, prompt) {
+  if (conn.enabled === false) throw new Error('Connection disabled');
+  if (conn.budgetUsd && monthCost(conn.id) >= conn.budgetUsd) throw new Error('Monthly budget cap reached');
+  if (conn.kind === 'openai') return runOpenAICompatible(conn, prompt);
+  if (conn.kind === 'anthropic') return runAnthropic(conn, prompt);
+  if (conn.kind === 'gemini') return runGemini(conn, prompt);
+  if (conn.kind === 'devin') return runDevin(conn, prompt);
+  if (conn.kind === 'cli') return runCli(conn, prompt);
+  if (conn.kind === 'webhook') return runWebhook(conn, prompt);
+  if (conn.kind === 'manual') return { output: 'Manual handoff recorded. Copy the prompt into this agent, then paste the result back into OmniAgent.', usage: null };
+  throw new Error(`Unsupported connection kind: ${conn.kind}`);
+}
+
+function updateRun(run) {
+  const index = state.runs.findIndex(r => r.id === run.id);
+  if (index >= 0) state.runs[index] = run;
+  saveState();
+}
+
+async function executeRun(run) {
+  run.status = 'running';
+  updateRun(run);
+  logActivity('run-started', `Run started in ${run.mode} mode`, { runId: run.id });
+  const selected = state.connections.filter(c => run.connectionIds.includes(c.id));
+  const executeOne = async (conn, prompt) => {
+    const started = Date.now();
+    const result = { connectionId: conn.id, label: conn.label, status: 'running', startedAt: now() };
+    run.results.push(result);
+    updateRun(run);
+    try {
+      const response = await executeConnection(conn, prompt);
+      result.status = 'completed';
+      result.output = response.output;
+      result.usage = response.usage || null;
+      result.costUsd = estimateCost(conn, response.usage);
+      result.externalUrl = response.externalUrl || null;
+      result.durationMs = Date.now() - started;
+      result.completedAt = now();
+    } catch (error) {
+      result.status = 'failed';
+      result.error = String(error.message || error);
+      result.durationMs = Date.now() - started;
+      result.completedAt = now();
+    }
+    updateRun(run);
+    return result;
+  };
+
+  if (run.mode === 'pipeline') {
+    let carry = run.prompt;
+    for (const conn of selected) {
+      const result = await executeOne(conn, carry);
+      if (result.status === 'completed' && result.output) {
+        carry = `Previous agent output from ${conn.label}:\n${result.output}\n\nOriginal task:\n${run.prompt}\n\nImprove, verify, or continue the work.`;
+      }
+    }
+  } else {
+    await Promise.all(selected.map(conn => executeOne(conn, run.prompt)));
+  }
+
+  if (run.mode === 'consensus' && run.judgeConnectionId) {
+    const judge = state.connections.find(c => c.id === run.judgeConnectionId);
+    if (judge) {
+      const answers = run.results.filter(r => r.output).map(r => `Agent: ${r.label}\n${r.output}`).join('\n\n---\n\n');
+      const synthesisPrompt = `You are the coordinator for a multi-agent team. Compare these independent answers, identify agreement/disagreement, and produce the best final answer with action items.\n\nOriginal task:\n${run.prompt}\n\nAnswers:\n${answers}`;
+      const started = Date.now();
+      try {
+        const response = await executeConnection(judge, synthesisPrompt);
+        run.synthesis = {
+          connectionId: judge.id,
+          label: judge.label,
+          output: response.output,
+          usage: response.usage || null,
+          costUsd: estimateCost(judge, response.usage),
+          durationMs: Date.now() - started,
+          completedAt: now()
+        };
+      } catch (error) {
+        run.synthesis = { connectionId: judge.id, label: judge.label, error: String(error.message || error), completedAt: now() };
+      }
+    }
+  }
+
+  const failures = run.results.filter(r => r.status === 'failed').length;
+  run.status = failures === run.results.length && run.results.length ? 'failed' : 'completed';
+  run.completedAt = now();
+  updateRun(run);
+  logActivity(run.status === 'failed' ? 'run-failed' : 'run-completed', `Run ${run.status} with ${run.results.length} agent result(s)`, { runId: run.id });
+}
+
+async function testConnection(conn) {
+  if (conn.kind === 'manual') return { ok: true, message: 'Manual connection saved; no remote test applies.' };
+  if (conn.kind === 'cli') {
+    const binary = (conn.commandTemplate || '').trim().split(/\s+/)[0];
+    const path = detectCli(binary);
+    if (!path) throw new Error(`CLI not installed or not on PATH: ${binary}`);
+    return { ok: true, message: `${binary} found at ${path}. Authentication is inherited when a run executes.` };
+  }
+  if (conn.kind === 'devin') {
+    const key = decryptSecret(conn.secret);
+    if (!key) throw new Error('Missing Devin API key');
+    const base = (conn.baseUrl || 'https://api.devin.ai').replace(/\/+$/, '');
+    await fetchJson(`${base}/v1/sessions?limit=1`, { headers: { authorization: `Bearer ${key}` } });
+    return { ok: true, message: 'Devin API key validated without creating a session.' };
+  }
+  const response = await executeConnection(conn, 'Reply with exactly: OK');
+  return { ok: true, message: 'Provider responded successfully.', output: response.output.slice(0, 500), usage: response.usage || null };
+}
+
+const mime = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon'
+};
+
+function serveStatic(req, res, pathname) {
+  let file = pathname === '/' ? '/index.html' : pathname;
+  file = path.normalize(file).replace(/^([.][.][/\\])+/, '');
+  const abs = path.join(DIST, file);
+  if (!abs.startsWith(DIST) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('Not found');
+    return;
+  }
+  res.writeHead(200, {
+    'content-type': mime[path.extname(abs)] || 'application/octet-stream',
+    'cache-control': 'no-cache',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'same-origin'
+  });
+  fs.createReadStream(abs).pipe(res);
+}
+
+async function handleApi(req, res, pathname) {
+  if (req.method === 'GET' && pathname === '/api/state') {
+    const recentRuns = state.runs.slice(0, 50);
+    return jsonResponse(res, 200, {
+      ok: true,
+      now: now(),
+      providers,
+      cliStatus: cliStatus(),
+      connections: state.connections.map(publicConnection),
+      runs: recentRuns,
+      activity: state.activity.slice(0, 100),
+      capabilities: {
+        apiAgents: providers.filter(p => ['openai', 'anthropic', 'gemini', 'devin'].includes(p.kind)).length,
+        cliAgents: providers.filter(p => p.kind === 'cli').length,
+        realtime: 'API and local CLI execution; browser-only agents are tracked as manual handoffs'
+      }
+    });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/connections') {
+    const body = await readBody(req);
+    const provider = providers.find(p => p.id === body.providerId);
+    if (!provider) return jsonResponse(res, 400, { ok: false, error: 'Unknown provider' });
+    const conn = {
+      id: id('conn'),
+      providerId: provider.id,
+      label: String(body.label || provider.name).slice(0, 120),
+      kind: resolveConnectionKind(provider, body.transport),
+      baseUrl: String(body.baseUrl || provider.endpoint || '').trim(),
+      model: String(body.model || provider.defaultModel || '').trim(),
+      commandTemplate: String(body.commandTemplate || provider.commandTemplate || '').trim(),
+      budgetUsd: Number(body.budgetUsd || 0),
+      inputCostPerMillion: Number(body.inputCostPerMillion || 0),
+      outputCostPerMillion: Number(body.outputCostPerMillion || 0),
+      maxTokens: Number(body.maxTokens || 1200),
+      maxAcuLimit: Number(body.maxAcuLimit || 0),
+      enabled: body.enabled !== false,
+      secret: encryptSecret(body.apiKey || ''),
+      createdAt: now(),
+      updatedAt: now()
+    };
+    state.connections.unshift(conn);
+    logActivity('connection-added', `${conn.label} connection added`, { providerId: provider.id });
+    saveState();
+    return jsonResponse(res, 201, { ok: true, connection: publicConnection(conn) });
+  }
+
+  const connMatch = pathname.match(/^\/api\/connections\/([^/]+)(\/test)?$/);
+  if (connMatch) {
+    const conn = state.connections.find(c => c.id === connMatch[1]);
+    if (!conn) return jsonResponse(res, 404, { ok: false, error: 'Connection not found' });
+    if (req.method === 'DELETE' && !connMatch[2]) {
+      state.connections = state.connections.filter(c => c.id !== conn.id);
+      logActivity('connection-removed', `${conn.label} connection removed`, { providerId: conn.providerId });
+      saveState();
+      return jsonResponse(res, 200, { ok: true });
+    }
+    if (req.method === 'PATCH' && !connMatch[2]) {
+      const body = await readBody(req);
+      const provider = providers.find(p => p.id === conn.providerId) || {};
+      if (body.transport !== undefined) conn.kind = resolveConnectionKind(provider, body.transport);
+      ['label', 'baseUrl', 'model', 'commandTemplate'].forEach(field => {
+        if (body[field] !== undefined) conn[field] = String(body[field]).trim();
+      });
+      ['budgetUsd', 'inputCostPerMillion', 'outputCostPerMillion', 'maxTokens', 'maxAcuLimit'].forEach(field => {
+        if (body[field] !== undefined) conn[field] = Number(body[field] || 0);
+      });
+      if (body.enabled !== undefined) conn.enabled = Boolean(body.enabled);
+      if (body.apiKey) conn.secret = encryptSecret(body.apiKey);
+      conn.updatedAt = now();
+      logActivity('connection-updated', `${conn.label} connection updated`, { providerId: conn.providerId });
+      saveState();
+      return jsonResponse(res, 200, { ok: true, connection: publicConnection(conn) });
+    }
+    if (req.method === 'POST' && connMatch[2] === '/test') {
+      try {
+        const result = await testConnection(conn);
+        logActivity('connection-test', `${conn.label} test passed`, { providerId: conn.providerId });
+        return jsonResponse(res, 200, { ok: true, ...result });
+      } catch (error) {
+        logActivity('connection-test-failed', `${conn.label} test failed: ${error.message}`, { providerId: conn.providerId });
+        return jsonResponse(res, 200, { ok: false, error: String(error.message || error) });
+      }
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/orchestrate') {
+    const body = await readBody(req);
+    const prompt = String(body.prompt || '').trim();
+    const mode = ['parallel', 'pipeline', 'consensus'].includes(body.mode) ? body.mode : 'parallel';
+    const connectionIds = Array.isArray(body.connectionIds) ? body.connectionIds.filter(Boolean) : [];
+    if (!prompt) return jsonResponse(res, 400, { ok: false, error: 'Prompt is required' });
+    if (!connectionIds.length) return jsonResponse(res, 400, { ok: false, error: 'Select at least one agent' });
+    const known = new Set(state.connections.map(c => c.id));
+    const missing = connectionIds.filter(x => !known.has(x));
+    if (missing.length) return jsonResponse(res, 400, { ok: false, error: 'Unknown connection selected' });
+    const run = {
+      id: id('run'), prompt, mode, connectionIds,
+      judgeConnectionId: body.judgeConnectionId || null,
+      status: 'queued', createdAt: now(), results: []
+    };
+    state.runs.unshift(run);
+    state.runs = state.runs.slice(0, 200);
+    saveState();
+    executeRun(run).catch(error => {
+      run.status = 'failed';
+      run.error = String(error.message || error);
+      run.completedAt = now();
+      updateRun(run);
+    });
+    return jsonResponse(res, 202, { ok: true, run });
+  }
+
+  const runMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+  if (req.method === 'GET' && runMatch) {
+    const run = state.runs.find(r => r.id === runMatch[1]);
+    if (!run) return jsonResponse(res, 404, { ok: false, error: 'Run not found' });
+    return jsonResponse(res, 200, { ok: true, run });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/manual-result') {
+    const body = await readBody(req);
+    const run = state.runs.find(r => r.id === body.runId);
+    const result = run?.results.find(r => r.connectionId === body.connectionId);
+    if (!run || !result) return jsonResponse(res, 404, { ok: false, error: 'Manual result target not found' });
+    result.output = String(body.output || '').slice(0, 100000);
+    result.status = 'completed';
+    result.completedAt = now();
+    updateRun(run);
+    logActivity('manual-result', `Manual result recorded for ${result.label}`, { runId: run.id });
+    return jsonResponse(res, 200, { ok: true });
+  }
+
+  return jsonResponse(res, 404, { ok: false, error: 'API route not found' });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (url.pathname.startsWith('/api/')) {
+      if (req.method === 'OPTIONS') return res.end();
+      return await handleApi(req, res, url.pathname);
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { 'content-type': 'text/plain' });
+      return res.end('Method not allowed');
+    }
+    serveStatic(req, res, decodeURIComponent(url.pathname));
+  } catch (error) {
+    jsonResponse(res, 500, { ok: false, error: String(error.message || error) });
+  }
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`OmniAgent listening on http://localhost:${PORT}`);
+});
