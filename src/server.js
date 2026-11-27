@@ -69,7 +69,7 @@ const providers = [
   {
     id: 'openai', name: 'OpenAI / Codex', maker: 'OpenAI', kind: 'openai', access: 'API + Codex CLI',
     endpoint: 'https://api.openai.com/v1', defaultModel: '', cliNames: ['codex'],
-    commandTemplate: 'codex exec --approve-for-me --skip-git-repo-check -c sandbox_workspace_write.network_access=true "$OMNI_PROMPT" < /dev/null',
+    commandTemplate: 'codex exec --approve-for-me --skip-git-repo-check -c sandbox_workspace_write.network_access=true -o "$OMNI_OUTPUT_FILE" "$OMNI_PROMPT" < /dev/null',
     creditRoute: 'OpenAI API balance or the signed-in ChatGPT/Codex plan in the CLI',
     docs: 'https://developers.openai.com/codex/cli', source: 'https://agentatlas.dev/guides/headless-mode-ai-coding-agents/',
     notes: 'Codex CLI supports non-interactive codex exec runs; API use is billed per token.'
@@ -683,7 +683,10 @@ function runCli(conn, prompt, context = {}) {
   return new Promise((resolve, reject) => {
     if (!conn.commandTemplate) return reject(new Error('Missing command template'));
     const started = Date.now();
-    const childEnv = { ...process.env, OMNI_PROMPT: prompt };
+    const outputDir = path.join(DATA_DIR, 'cli-output');
+    fs.mkdirSync(outputDir, { recursive: true });
+    const outputFile = path.join(outputDir, `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.txt`);
+    const childEnv = { ...process.env, OMNI_PROMPT: prompt, OMNI_OUTPUT_FILE: outputFile };
     const connectionSecret = decryptSecret(conn.secret);
     const credentialEnv = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', gemini: 'GEMINI_API_KEY', xai: 'XAI_API_KEY', kimi: 'MOONSHOT_API_KEY' };
     if (connectionSecret && credentialEnv[conn.providerId]) childEnv[credentialEnv[conn.providerId]] = connectionSecret;
@@ -711,7 +714,10 @@ function runCli(conn, prompt, context = {}) {
     child.on('close', code => {
       clearTimeout(timeout);
       if (code === 0) {
-        resolve({ output: stdout.trim() || '(command completed with no stdout)', usage: null, durationMs: Date.now() - started });
+        let fileOutput = '';
+        try { fileOutput = fs.readFileSync(outputFile, 'utf8').trim(); } catch {}
+        try { fs.rmSync(outputFile, { force: true }); } catch {}
+        resolve({ output: fileOutput || stdout.trim() || '(command completed with no stdout)', usage: null, durationMs: Date.now() - started });
       } else {
         reject(new Error(`CLI exited ${code}: ${(stderr || stdout).trim().slice(0, 1000)}`));
       }
@@ -750,7 +756,15 @@ async function executeRun(run) {
     run.results.push(result);
     updateRun(run);
     try {
-      const response = await executeConnection(conn, prompt, executionContext);
+      let connectionContext = executionContext;
+      if (executionContext.workspace && conn.kind === 'cli') {
+        const isolatedWorkspace = `${executionContext.workspace}-${conn.id}`;
+        fs.rmSync(isolatedWorkspace, { recursive: true, force: true });
+        fs.cpSync(executionContext.workspace, isolatedWorkspace, { recursive: true });
+        connectionContext = { ...executionContext, workspace: isolatedWorkspace };
+      }
+      const branchHint = executionContext.workspace ? `\n\nIf you create a pull request, use a unique branch named omniagent/${run.id.replace(/^run_/, '')}-${conn.id.replace(/^conn_/, '')} and do not force-push.` : '';
+      const response = await executeConnection(conn, prompt + branchHint, connectionContext);
       result.status = 'completed';
       result.output = response.output;
       result.usage = response.usage || null;
