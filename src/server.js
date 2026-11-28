@@ -10,6 +10,8 @@ const DATA_DIR = process.env.OMNIAGENT_DATA_DIR || path.join(process.env.HOME ||
 const DATA_FILE = path.join(DATA_DIR, 'data.json');
 const KEY_FILE = path.join(DATA_DIR, 'secret.key');
 const PORT = Number(process.env.PORT || 4173);
+const WINDOWS_LOCAL_ONLY = process.platform === 'win32';
+const LISTEN_HOST = WINDOWS_LOCAL_ONLY ? '127.0.0.1' : '0.0.0.0';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -1240,8 +1242,24 @@ async function handleApi(req, res, pathname) {
   return jsonResponse(res, 404, { ok: false, error: 'API route not found' });
 }
 
+function isLoopbackRequest(req) {
+  const hosts = req.headersDistinct.host;
+  if (hosts?.length !== 1) return false;
+  const host = hosts[0].toLowerCase();
+  const port = req.socket.localPort;
+  const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (port === 80) allowedHosts.push('127.0.0.1', 'localhost');
+  if (!allowedHosts.includes(host)) return false;
+
+  const origins = req.headersDistinct.origin;
+  return !origins || (origins.length === 1 && origins[0] === new URL(`http://${host}`).origin);
+}
+
 const server = http.createServer(async (req, res) => {
   try {
+    if (WINDOWS_LOCAL_ONLY && !isLoopbackRequest(req)) {
+      return jsonResponse(res, 403, { ok: false, error: 'Windows requests must use the local dashboard origin' });
+    }
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname.startsWith('/api/')) {
       if (req.method === 'OPTIONS') return res.end();
@@ -1259,6 +1277,7 @@ const server = http.createServer(async (req, res) => {
 
 setInterval(() => autopilotSchedulerTick().catch(() => {}), 60000);
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`OmniAgent listening on http://localhost:${PORT}`);
+server.listen(PORT, LISTEN_HOST, () => {
+  const dashboardHost = WINDOWS_LOCAL_ONLY ? LISTEN_HOST : 'localhost';
+  console.log(`OmniAgent listening on http://${dashboardHost}:${server.address().port}`);
 });
