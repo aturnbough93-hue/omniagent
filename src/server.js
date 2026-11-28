@@ -10,8 +10,9 @@ const DATA_DIR = process.env.OMNIAGENT_DATA_DIR || path.join(process.env.HOME ||
 const DATA_FILE = path.join(DATA_DIR, 'data.json');
 const KEY_FILE = path.join(DATA_DIR, 'secret.key');
 const PORT = Number(process.env.PORT || 4173);
-const WINDOWS_LOCAL_ONLY = process.platform === 'win32';
-const LISTEN_HOST = WINDOWS_LOCAL_ONLY ? '127.0.0.1' : '0.0.0.0';
+const IS_WINDOWS = process.platform === 'win32';
+const WINDOWS_SYSTEM_DIR = IS_WINDOWS ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32') : null;
+const LISTEN_HOST = IS_WINDOWS ? '127.0.0.1' : '0.0.0.0';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -186,10 +187,10 @@ const providers = [
 ];
 
 function findCliShell() {
-  if (process.platform !== 'win32') return '/bin/zsh';
+  if (!IS_WINDOWS) return '/bin/zsh';
   try {
-    const gitPaths = execFileSync('where.exe', ['$PATH:git.exe'], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true
+    const gitPaths = execFileSync(path.join(WINDOWS_SYSTEM_DIR, 'where.exe'), ['$PATH:git.exe'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, windowsHide: true
     });
     for (const gitPath of gitPaths.trim().split(/\r?\n/)) {
       const bashPath = path.resolve(path.dirname(gitPath), '..', 'bin', 'bash.exe');
@@ -739,9 +740,9 @@ async function runDevin(conn, prompt) {
 }
 
 function stopCli(child) {
-  if (process.platform === 'win32' && child.pid) {
+  if (IS_WINDOWS && child.pid) {
     try {
-      execFileSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+      execFileSync(path.join(WINDOWS_SYSTEM_DIR, 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
         stdio: 'ignore', timeout: 5000, windowsHide: true
       });
       return;
@@ -759,7 +760,7 @@ function runCli(conn, prompt, context = {}) {
     fs.mkdirSync(outputDir, { recursive: true });
     const outputFile = path.join(outputDir, `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.txt`);
     const childEnv = { ...process.env, OMNI_PROMPT: prompt, OMNI_OUTPUT_FILE: outputFile };
-    if (process.platform === 'win32') {
+    if (IS_WINDOWS) {
       // Git Bash can rewrite POSIX-looking arguments before launching native programs.
       childEnv.MSYS2_ARG_CONV_EXCL = '*';
       if (childEnv.MSYS2_ENV_CONV_EXCL !== '*') {
@@ -1257,7 +1258,7 @@ function isLoopbackRequest(req) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    if (WINDOWS_LOCAL_ONLY && !isLoopbackRequest(req)) {
+    if (IS_WINDOWS && !isLoopbackRequest(req)) {
       return jsonResponse(res, 403, { ok: false, error: 'Windows requests must use the local dashboard origin' });
     }
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -1278,6 +1279,6 @@ const server = http.createServer(async (req, res) => {
 setInterval(() => autopilotSchedulerTick().catch(() => {}), 60000);
 
 server.listen(PORT, LISTEN_HOST, () => {
-  const dashboardHost = WINDOWS_LOCAL_ONLY ? LISTEN_HOST : 'localhost';
+  const dashboardHost = IS_WINDOWS ? LISTEN_HOST : 'localhost';
   console.log(`OmniAgent listening on http://${dashboardHost}:${server.address().port}`);
 });
