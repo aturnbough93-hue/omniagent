@@ -2,7 +2,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn, execSync } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
@@ -183,10 +183,27 @@ const providers = [
   }
 ];
 
-function detectCli(command) {
-  if (!command) return null;
+function findCliShell() {
+  if (process.platform !== 'win32') return '/bin/zsh';
   try {
-    return execSync(`command -v ${JSON.stringify(command)}`, { encoding: 'utf8', shell: '/bin/zsh', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    const gitPaths = execFileSync('where.exe', ['$PATH:git.exe'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true
+    });
+    for (const gitPath of gitPaths.trim().split(/\r?\n/)) {
+      const bashPath = path.resolve(path.dirname(gitPath), '..', 'bin', 'bash.exe');
+      if (fs.existsSync(bashPath)) return bashPath;
+    }
+  } catch {}
+  return null;
+}
+const CLI_SHELL = findCliShell();
+
+function detectCli(command) {
+  if (!command || !CLI_SHELL) return null;
+  try {
+    return execFileSync(CLI_SHELL, ['-lc', 'command -v -- "$1"', 'omniagent', command], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true
+    }).trim() || null;
   } catch {
     return null;
   }
@@ -719,14 +736,34 @@ async function runDevin(conn, prompt) {
   };
 }
 
+function stopCli(child) {
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      execFileSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore', timeout: 5000, windowsHide: true
+      });
+      return;
+    } catch {}
+  }
+  child.kill('SIGTERM');
+}
+
 function runCli(conn, prompt, context = {}) {
   return new Promise((resolve, reject) => {
     if (!conn.commandTemplate) return reject(new Error('Missing command template'));
+    if (!CLI_SHELL) return reject(new Error('Install Git for Windows and add git.exe to PATH to run CLI agents.'));
     const started = Date.now();
     const outputDir = path.join(DATA_DIR, 'cli-output');
     fs.mkdirSync(outputDir, { recursive: true });
     const outputFile = path.join(outputDir, `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.txt`);
     const childEnv = { ...process.env, OMNI_PROMPT: prompt, OMNI_OUTPUT_FILE: outputFile };
+    if (process.platform === 'win32') {
+      // Git Bash can rewrite POSIX-looking arguments before launching native programs.
+      childEnv.MSYS2_ARG_CONV_EXCL = '*';
+      if (childEnv.MSYS2_ENV_CONV_EXCL !== '*') {
+        childEnv.MSYS2_ENV_CONV_EXCL = [childEnv.MSYS2_ENV_CONV_EXCL, 'OMNI_PROMPT', 'OMNI_OUTPUT_FILE'].filter(Boolean).join(';');
+      }
+    }
     const connectionSecret = decryptSecret(conn.secret);
     const credentialEnv = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', gemini: 'GEMINI_API_KEY', xai: 'XAI_API_KEY', kimi: 'MOONSHOT_API_KEY' };
     if (connectionSecret && credentialEnv[conn.providerId]) childEnv[credentialEnv[conn.providerId]] = connectionSecret;
@@ -736,19 +773,26 @@ function runCli(conn, prompt, context = {}) {
       childEnv.GITHUB_TOKEN = context.githubToken;
     }
     if (context.gitconfig) childEnv.GIT_CONFIG_GLOBAL = context.gitconfig;
-    const child = spawn('/bin/zsh', ['-lc', conn.commandTemplate], {
+    const child = spawn(CLI_SHELL, ['-lc', conn.commandTemplate], {
       env: childEnv,
       cwd: context.workspace || ROOT,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
     });
     let stdout = '';
     let stderr = '';
+    let stopping = false;
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      stopCli(child);
+    };
     const timeoutMs = Number(process.env.OMNIAGENT_CLI_TIMEOUT_MS || 10 * 60 * 1000);
     const timeout = setTimeout(() => {
-      child.kill('SIGTERM');
+      stop();
       reject(new Error(`CLI timed out after ${Math.round(timeoutMs / 60000)} minutes`));
     }, timeoutMs);
-    child.stdout.on('data', d => { stdout += d; if (stdout.length > 500000) child.kill(); });
+    child.stdout.on('data', d => { stdout += d; if (stdout.length > 500000) stop(); });
     child.stderr.on('data', d => { stderr += d; if (stderr.length > 100000) stderr = stderr.slice(-100000); });
     child.on('error', err => { clearTimeout(timeout); reject(err); });
     child.on('close', code => {
