@@ -6,8 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 
-const PORT = 4900 + Math.floor(Math.random() * 90);
 let server;
+let PORT;
 let dataDir;
 
 function request({ method = 'GET', path: urlPath = '/api/state', headers = {}, body, host = '127.0.0.1' } = {}) {
@@ -26,11 +26,14 @@ function request({ method = 'GET', path: urlPath = '/api/state', headers = {}, b
 before(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omniagent-test-'));
   server = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), OMNIAGENT_DATA_DIR: dataDir },
+    env: { ...process.env, PORT: '0', OMNIAGENT_DATA_DIR: dataDir },
     stdio: ['ignore', 'pipe', 'inherit']
   });
   await new Promise((resolve, reject) => {
-    server.stdout.on('data', chunk => { if (String(chunk).includes('listening')) resolve(); });
+    server.stdout.on('data', chunk => {
+      const match = String(chunk).match(/listening on http:\/\/[^:]+:(\d+)/);
+      if (match) { PORT = Number(match[1]); resolve(); }
+    });
     server.on('exit', code => reject(new Error(`server exited with ${code}`)));
   });
 });
