@@ -30,8 +30,10 @@ before(async () => {
     stdio: ['ignore', 'pipe', 'inherit']
   });
   await new Promise((resolve, reject) => {
+    let output = '';
     server.stdout.on('data', chunk => {
-      const match = String(chunk).match(/listening on http:\/\/[^:]+:(\d+)/);
+      output += chunk;
+      const match = output.match(/listening on http:\/\/[^:]+:(\d+)\r?\n/);
       if (match) { PORT = Number(match[1]); resolve(); }
     });
     server.on('exit', code => reject(new Error(`server exited with ${code}`)));
