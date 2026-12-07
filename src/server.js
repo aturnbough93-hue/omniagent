@@ -12,7 +12,7 @@ const KEY_FILE = path.join(DATA_DIR, 'secret.key');
 const PORT = Number(process.env.PORT || 4173);
 const IS_WINDOWS = process.platform === 'win32';
 const WINDOWS_SYSTEM_DIR = IS_WINDOWS ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32') : null;
-const LISTEN_HOST = IS_WINDOWS ? '127.0.0.1' : '0.0.0.0';
+const LISTEN_HOST = '127.0.0.1';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -1258,8 +1258,8 @@ function isLoopbackRequest(req) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    if (IS_WINDOWS && !isLoopbackRequest(req)) {
-      return jsonResponse(res, 403, { ok: false, error: 'Windows requests must use the local dashboard origin' });
+    if (!isLoopbackRequest(req)) {
+      return jsonResponse(res, 403, { ok: false, error: 'Requests must use the local dashboard origin' });
     }
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname.startsWith('/api/')) {
@@ -1279,6 +1279,5 @@ const server = http.createServer(async (req, res) => {
 setInterval(() => autopilotSchedulerTick().catch(() => {}), 60000);
 
 server.listen(PORT, LISTEN_HOST, () => {
-  const dashboardHost = IS_WINDOWS ? LISTEN_HOST : 'localhost';
-  console.log(`OmniAgent listening on http://${dashboardHost}:${server.address().port}`);
+  console.log(`OmniAgent listening on http://${LISTEN_HOST}:${server.address().port}`);
 });
