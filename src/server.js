@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
+const { createCommands } = require('./commands');
 
 const ROOT = path.resolve(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
@@ -43,7 +44,7 @@ function decryptSecret(payload) {
   }
 }
 
-const emptyState = { connections: [], runs: [], activity: [], repoScans: [], missions: [], integrations: {}, settings: {} };
+const emptyState = { connections: [], runs: [], activity: [], repoScans: [], missions: [], integrations: {}, settings: {}, goals: [], memories: [] };
 function loadState() {
   try {
     return { ...emptyState, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) };
@@ -54,9 +55,20 @@ function loadState() {
 let state = loadState();
 function saveState() {
   const tmp = DATA_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, DATA_FILE);
 }
+
+// Interrupted goal rounds are never silently replayed after restart.
+let interruptedGoals = false;
+for (const run of state.runs) {
+  if (run.goalId && ['queued', 'running'].includes(run.status)) {
+    run.status = 'interrupted'; run.completedAt = new Date().toISOString(); interruptedGoals = true;
+  }
+}
+if (interruptedGoals) saveState();
+const commands = createCommands({ state, save: saveState, start: startOrchestration, id, now, encrypt: encryptSecret, decrypt: decryptSecret });
 
 function id(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
@@ -94,11 +106,11 @@ const providers = [
     notes: 'Gemini CLI supports gemini -p for one-shot headless prompts.'
   },
   {
-    id: 'xai', name: 'Grok / Grok Build', maker: 'xAI', kind: 'openai', access: 'OpenAI-compatible API',
-    endpoint: 'https://api.x.ai/v1', defaultModel: '', cliNames: [],
-    commandTemplate: '', creditRoute: 'xAI API token balance',
-    docs: 'https://docs.x.ai/developers/pricing', source: 'https://docs.x.ai/developers/pricing',
-    notes: 'xAI publishes OpenAI-compatible chat completion pricing for Grok and Grok Build models.'
+    id: 'xai', name: 'Grok / Grok Build', maker: 'xAI', kind: 'openai', access: 'OpenAI-compatible API + Grok CLI',
+    endpoint: 'https://api.x.ai/v1', defaultModel: '', cliNames: ['grok'],
+    commandTemplate: 'grok -p "$OMNI_PROMPT" --output-format plain', creditRoute: 'xAI API balance or the signed-in Grok CLI account',
+    docs: 'https://x.ai/build', source: 'https://x.ai/build',
+    notes: 'Optional Grok Build CLI uses its own authorization. Install separately, verify grok --version, and do not bypass approval or assume free model usage.'
   },
   {
     id: 'kimi', name: 'Kimi / Kimi Code', maker: 'Moonshot AI', kind: 'openai', access: 'OpenAI-compatible API + CLI',
@@ -498,7 +510,7 @@ async function autopilotSchedulerTick() {
   }
 }
 
-function startOrchestration({ prompt, mode = 'parallel', connectionIds = [], judgeConnectionId = null, origin = 'manual', missionId = null, repo = null }) {
+function startOrchestration({ prompt, mode = 'parallel', connectionIds = [], judgeConnectionId = null, origin = 'manual', missionId = null, repo = null, goalId = null, goalStep = null }) {
   const known = new Set(state.connections.map(c => c.id));
   const missing = connectionIds.filter(x => !known.has(x));
   if (!prompt) return { error: 'Prompt is required' };
@@ -506,8 +518,14 @@ function startOrchestration({ prompt, mode = 'parallel', connectionIds = [], jud
   if (missing.length) return { error: 'Unknown connection selected' };
   const run = {
     id: id('run'), prompt, mode, connectionIds,
-    judgeConnectionId, status: 'queued', createdAt: now(), results: [], origin, missionId, repo
+    judgeConnectionId, status: 'queued', createdAt: now(), results: [], origin, missionId, repo, ...(goalId ? { goalId } : {})
   };
+  if (goalId) {
+    const goal = state.goals.find(g => g.id === goalId);
+    if (!goal) return { error: 'Goal not found' };
+    goal.rounds.push({ runId: run.id, step: goalStep, createdAt: now() });
+    goal.updatedAt = now();
+  }
   state.runs.unshift(run);
   state.runs = state.runs.slice(0, 200);
   saveState();
@@ -839,7 +857,7 @@ async function executeRun(run) {
   const executionContext = await prepareAutopilotWorkspace(run) || {};
   const executeOne = async (conn, prompt) => {
     const started = Date.now();
-    const result = { connectionId: conn.id, label: conn.label, status: 'running', startedAt: now() };
+    const result = { connectionId: conn.id, label: conn.label, kind: conn.kind, status: 'running', startedAt: now() };
     run.results.push(result);
     updateRun(run);
     try {
@@ -970,6 +988,12 @@ function serveStatic(req, res, pathname) {
 }
 
 async function handleApi(req, res, pathname) {
+  if (req.method === 'POST' && pathname === '/api/commands') {
+    const body = await readBody(req);
+    const result = commands.dispatch(body);
+    const { status = 200, ...response } = result;
+    return jsonResponse(res, status, response);
+  }
   if (req.method === 'GET' && pathname === '/api/state') {
     const recentRuns = state.runs.slice(0, 50);
     const githubAuth = await resolveGithubAuth();
@@ -1207,6 +1231,7 @@ async function handleApi(req, res, pathname) {
   if (req.method === 'POST' && pathname === '/api/orchestrate') {
     const body = await readBody(req);
     const prompt = String(body.prompt || '').trim();
+    if (/^\/(?:goal|flush|memory|mem|dream)(?:\s|$)/.test(prompt)) return jsonResponse(res, 400, { ok: false, error: 'Use /api/commands for local control commands' });
     const mode = ['parallel', 'pipeline', 'consensus'].includes(body.mode) ? body.mode : 'parallel';
     const connectionIds = Array.isArray(body.connectionIds) ? body.connectionIds.filter(Boolean) : [];
     const started = startOrchestration({
@@ -1232,7 +1257,15 @@ async function handleApi(req, res, pathname) {
     const run = state.runs.find(r => r.id === body.runId);
     const result = run?.results.find(r => r.connectionId === body.connectionId);
     if (!run || !result) return jsonResponse(res, 404, { ok: false, error: 'Manual result target not found' });
-    result.output = String(body.output || '').slice(0, 100000);
+    // New goal results have immutable execution provenance. For historical ordinary
+    // manual runs only, permit the legacy connection's manual kind.
+    const manual = result.kind === 'manual' || (!run.goalId && !result.kind && state.connections.find(c => c.id === result.connectionId)?.kind === 'manual');
+    const linkedGoal = run.goalId && state.goals.find(g => g.id === run.goalId);
+    if (linkedGoal?.verifiedAt || linkedGoal?.cancelledAt) return jsonResponse(res, 409, { ok: false, error: 'Closed goal evidence cannot be changed' });
+    if (!manual || run.status !== 'completed' || result.status !== 'completed') return jsonResponse(res, 409, { ok: false, error: 'Only a completed manual handoff accepts a manual result' });
+    if (typeof body.output !== 'string' || !body.output.trim() || body.output.length > 100000) return jsonResponse(res, 400, { ok: false, error: 'A nonempty manual result is required (up to 100,000 characters)' });
+    result.output = body.output;
+    result.manualResultRecordedAt = now();
     result.status = 'completed';
     result.completedAt = now();
     updateRun(run);

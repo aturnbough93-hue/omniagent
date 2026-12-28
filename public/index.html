@@ -81,6 +81,12 @@
           <button id="runBtn" class="primary large">Run selected agents</button>
           <span id="runHint">CLI commands receive the prompt as <code>OMNI_PROMPT</code>.</span>
         </div>
+        <div class="notice">
+          Local commands: <code>/goal &lt;objective&gt;</code>, <code>/flush</code>,
+          <code>/memory</code> (<code>/mem</code>), and <code>/dream</code>.
+          Commands do not send stored memories to agents.
+        </div>
+        <pre id="commandResult" role="status" aria-live="polite" hidden style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
       </section>
 
       <section class="panel">
