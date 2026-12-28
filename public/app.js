@@ -10,6 +10,7 @@ const els = {
   modeInput: document.getElementById('modeInput'),
   judgeInput: document.getElementById('judgeInput'),
   runBtn: document.getElementById('runBtn'),
+  commandResult: document.getElementById('commandResult'),
   refreshBtn: document.getElementById('refreshBtn'),
   newConnectionBtn: document.getElementById('newConnectionBtn'),
   newConnectionBtn2: document.getElementById('newConnectionBtn2'),
@@ -571,6 +572,31 @@ async function runSelected() {
   const prompt = els.promptInput.value.trim();
   const connectionIds = [...els.agentPicker.querySelectorAll('input[type=checkbox]:checked')].map(input => input.value);
   if (!prompt) return toast('Enter a task prompt first.');
+  if (prompt.startsWith('/')) {
+    els.runBtn.disabled = true;
+    els.commandResult.hidden = false;
+    els.commandResult.textContent = 'Running local command…';
+    try {
+      const startsObjective = /^\/goal\s+(?!list(?:\s|$)|show(?:\s|$)|resume(?:\s|$)|verify(?:\s|$)|cancel(?:\s|$))\S/.test(prompt);
+      const dispatching = /^\/goal\s+resume(?:\s|$)/.test(prompt) || (startsObjective && connectionIds.length > 0);
+      const verifying = /^\/goal\s+verify(?:\s|$)/.test(prompt);
+      if (dispatching && !window.confirm('Dispatch this bounded round to the selected agents? Provider credits may be used.')) {
+        els.commandResult.textContent = 'Dispatch cancelled.'; return;
+      }
+      if (verifying && !window.confirm('Confirm that you independently verified the objective with the evidence provided, not just agent output.')) {
+        els.commandResult.textContent = 'Verification cancelled.'; return;
+      }
+      const result = await api('/api/commands', { method: 'POST', body: JSON.stringify({
+        command: prompt, connectionIds, mode: els.modeInput.value, judgeConnectionId: els.judgeInput.value || null,
+        confirmRun: dispatching, confirmVerification: verifying
+      }) });
+      els.commandResult.textContent = JSON.stringify(result, null, 2);
+      els.promptInput.value = '';
+      await refresh();
+    } catch (error) { els.commandResult.textContent = error.message; }
+    finally { els.runBtn.disabled = false; }
+    return;
+  }
   if (!connectionIds.length) return toast('Select at least one connected agent.');
   els.runBtn.disabled = true;
   try {
