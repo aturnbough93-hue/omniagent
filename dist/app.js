@@ -393,7 +393,7 @@ function updateProviderFields(preferredTransport = null) {
   document.getElementById('transportRow').style.display = transports.length > 1 ? '' : 'none';
   els.baseUrlInput.value = els.baseUrlInput.value || provider.endpoint || '';
   els.commandInput.value = els.commandInput.value || provider.commandTemplate || '';
-  els.providerHelp.textContent = `${provider.creditRoute || ''} ${provider.notes || ''}`.trim();
+  els.providerHelp.textContent = [provider.creditRoute && `Credit route: ${provider.creditRoute}.`, provider.notes].filter(Boolean).join(' ');
   updateFieldVisibility();
 }
 
